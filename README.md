@@ -14,6 +14,8 @@
 * 재수행 옵션(-rerun)을 통해 소스 경로의 신규 및 수정된 오브젝트 및 파일만 추가로 이관하는 기능 제공
 * 상태 확인 옵션(-status)을 통해 현재 수행 중인 이관 작업의 상태를 실시간으로 모니터링 가능 
 * 수행 쓰레드 수 지정 옵션(-thread=`number`)을 통해 이관 작업 부하 및 성능 제어 가능
+* 작업 정보(job·객체 목록)를 MariaDB, PostgreSQL, SQLite 중 하나에 저장 (`etc/ifs-mover.conf`의 `db_repository`)
+* DB 작업이 실패하면 일시적인 오류(접속 끊김 등)는 다시 시도하고, 끝내 실패하면 job을 ERROR로 끝냄 (빠진 객체가 있는 채로 COMPLETE가 되지 않음)
 * (주의) Versioning을 지원하지 않습니다. 최신 파일만 이관합니다. Source에서 ListObjects한 대상만 Target으로 이관합니다.
 
 ### 실행 옵션
@@ -479,22 +481,75 @@ python ifs_mover -t=file -source=source.conf -target=target.conf -thread=4
 * '..' or '.-' or '-.'이 container 이름에 포함된 경우 '..' or '.-' or '-.' 문자열을 버립니다.
 * 위의 규칙으로도 S3 bucket 이름에 규칙에 맞지 않는 경우 동작하지 않습니다.
 
-## DB Schema
-![](/images/heoks_ifs_mover_db_5.png)
-
 ## conf 파일
-* 위치 etc/ifs-mover.conf
+* 위치 : 실행 위치/etc/ifs-mover.conf (배포판은 /usr/local/pspace/etc/mover/ifs-mover.conf)
+* ifsmoverRest를 같이 쓰는 경우, ifsmoverRest.conf의 db 설정과 같아야 합니다(같은 DB를 봅니다).
+
+| 키 | 설명 |
+|---|---|
+| db_repository | `mariadb`, `postgresql`, `sqlite` 중 하나(대소문자 구분 없음). 없으면 mariadb |
+| db_host | DB 서버 주소 (mariadb·postgresql) |
+| db_port | DB 포트 (mariadb 보통 3306, postgresql 보통 5432) |
+| db_name | database 이름. 없으면 만듭니다(계정에 만들 권한이 있어야 함) |
+| db_user | DB 계정 |
+| db_password | DB 계정 비밀번호 |
+| db_pool_size | DB 연결 수 |
+| replace_chars | target 경로에서 '-' 로 바꿀 문자들. 예: `[]+$\|(){}^` |
+| set_targfet_path_to_lowercase | 1 이면 target 경로를 소문자로 |
+
+* 값 뒤에 공백이나 주석을 붙이면 값의 일부가 됩니다. 주석은 `#`으로 시작하는 줄에만 씁니다.
+* mariadb·postgresql 은 db_host ~ db_pool_size 가 모두 있어야 합니다.
+* sqlite는 ifs_mover를 실행한 디렉터리의 `ifs-mover.db` 파일을 씁니다. db_host ~ db_pool_size는 필요 없습니다.
+
+#### MariaDB
 ```sh
-db_repository=mariadb   // [sqlite | mariadb]
-db_host=127.0.0.1       // mariadb 시 host ip
-db_name=ifsmover        // mariadb 시 database name
-db_port=3306            // mariadb 시 port
-db_user=root            // mariadb 시 user name
-db_password=1234        // mariadb 시 user password
-db_pool_size=10         // mariadb 시 db connection pool size
-replace_chars=[]+$|(){}^ // replace characters with '-'
-set_targfet_path_to_lowercase=1 // change target name to lowercase
+db_repository=mariadb
+db_host=127.0.0.1
+db_port=3306
+db_name=ifsmover
+db_user=ifsmover
+db_password=password
+db_pool_size=5
 ```
+
+#### PostgreSQL
+```sh
+db_repository=postgresql
+db_host=127.0.0.1
+db_port=5432
+db_name=ifsmover
+db_user=ifsmover
+db_password=password
+db_pool_size=5
+```
+* pgbouncer(transaction 모드)를 거쳐도 동작합니다.
+* 테이블 이름은 소문자로 만들어집니다(job, job_1_objects ...).
+
+#### SQLite
+```sh
+db_repository=sqlite
+```
+
+## DB
+
+ifs_mover가 시작할 때 JOB 테이블을 만들고, job마다 객체 목록 테이블을 만듭니다.
+
+| 테이블 | 내용 |
+|---|---|
+| JOB | job 하나에 한 줄. 상태, 시작·끝 시각, 개수·크기 카운터, pid, request_id(ifsmoverRest 요청 번호), 에러 |
+| JOB_`id`_OBJECTS | 옮길 객체 목록과 객체마다의 상태 |
+| JOB_`id`_RERUN_OBJECTS | rerun 때 새로 만든 목록. 지난 목록과 path·mtime으로 비교해 바뀌지 않은 객체는 건너뜀 |
+| JOB_`id`_TARGET_OBJECTS | target sync 설정 때 target에 이미 있는 객체 |
+
+* job 상태 : 0 INIT, 1 MOVE, 4 COMPLETE, 5 STOP, 6 REMOVE, 7 RERUN INIT, 8 RERUN MOVE, 10 ERROR
+* 객체 상태 : 1 옮길 것, 3 끝(옮김·건너뜀·삭제), 4 실패
+* 예전 버전이 만든 MariaDB 테이블을 그대로 씁니다. 처음 시작할 때 JOB 테이블에 request_id 열만 붙입니다.
+
+### DB 작업이 실패하면
+* 접속 끊김, 잠금 대기·교착, DB 재시작 같은 일시적인 오류는 1, 2, 4, 8, 16, 30초 간격으로 6번(약 1분) 다시 시도합니다.
+* 그래도 실패하거나 SQL 오류이면 목록 만들기·옮기기를 멈추고 job을 ERROR로 끝냅니다(에러 내용은 JOB의 error_desc, 로그).
+* 객체 상태와 카운터는 한 트랜잭션으로 바뀌므로, 다시 시도해도 개수가 두 번 더해지지 않습니다.
+* ERROR로 끝난 job은 -rerun 으로 이어서 할 수 있습니다(이미 옮긴 객체는 건너뜀).
 
 
 ## 로그 파일
@@ -506,7 +561,7 @@ set_targfet_path_to_lowercase=1 // change target name to lowercase
 
 ## Dependencies
 
-* com.amazonaws : aws-java-sdk-s3 : 1.11.256
+* com.amazonaws : aws-java-sdk-s3 : 1.12.262
 * ch.qos.logback : logback-classic : 1.2.3
 * org.slf4j : slf4j-api : ${slf4j.version}
 * org.slf4j : slf4j-simple : ${slf4j.version}
@@ -518,6 +573,7 @@ set_targfet_path_to_lowercase=1 // change target name to lowercase
 * com.github.openstack4j.core : openstack4j : 3.3
 * com.googlecode.json-simple : json-simple : 1.1.1
 * org.mariadb.jdbc : mariadb-java-client : 3.0.4
+* org.postgresql : postgresql : 42.7.12
 * com.zaxxer : HikariCP : 3.4.5
 
 ## 구동 환경
@@ -525,7 +581,10 @@ set_targfet_path_to_lowercase=1 // change target name to lowercase
 * OS : CentOS Linux release 7.5 이상
 * JDK : 1.8 이상
 * Python : 2.0 이상
-* mariadb : 10.5.21 이상
+* DB : 아래 중 하나
+  * MariaDB 10.5 이상
+  * PostgreSQL 10 이상
+  * SQLite (jar에 포함, 따로 설치하지 않음)
 
 ## How to Get Started
 <kbd>git clone https://github.com/infinistor/ifsmover.git</kbd>
@@ -550,7 +609,7 @@ set_targfet_path_to_lowercase=1 // change target name to lowercase
 * IfsMover를 실행시키기 위하여 필요한 파일은 4개입니다.
  * target/ifs-mover.jar - 소스 빌드 후, 생성된 실행 파일	
  * script/ifs_mover - ifs-mover.jar를 실행시켜주는 스크립트
- * script/ifs-mover.conf - db 관련 설정
+ * script/ifs-mover.conf - db 관련 설정 (본 문서의 "conf 파일" 참고)
  * script/ifs-mover.xml - log파일 관련 설정
 
 * 3개의 파일을 실행시킬 위치에 복사합니다.
