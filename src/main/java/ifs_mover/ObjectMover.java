@@ -27,6 +27,7 @@ import org.slf4j.LoggerFactory;
 import org.slf4j.MDC;
 
 import ifs_mover.db.MoverDB;
+import ifs_mover.db.MoverDbException;
 import ifs_mover.repository.IfsS3;
 import ifs_mover.repository.ObjectData;
 import ifs_mover.repository.Repository;
@@ -380,11 +381,6 @@ public class ObjectMover {
 				if (isDelete) {
 					if (isLatest) {
 						targetRepository.deleteObject(targetS3Client, targetBucket, targetPath, null);
-						if (isRerun) {
-							Utils.getDBInstance().updateRerunDeleteMarker(jobId, path, versionId);
-						} else {
-							Utils.getDBInstance().updateDeleteMarker(jobId, path, versionId);
-						}
 						return MoveResult.DELETE_SUCCESS;
 					}
 				} else {
@@ -393,21 +389,18 @@ public class ObjectMover {
 						if (targetRepository.getTargetSyncMode() == SyncMode.ETAG && type.equalsIgnoreCase(Repository.S3)) { // check ETAG
 							if (Utils.getDBInstance().compareObject(jobId, path, etag)) {
 								logger.warn("Ignored because it is the same as the target object. path : {}, versionId : {}, size : {}, etag : {}", path, versionId, size, etag);
-								Utils.updateSkipObject(jobId, path, versionId);
 								return MoveResult.SKIP;
 							}
 						} else if (targetRepository.getTargetSyncMode() == SyncMode.SIZE) {	// check SIZE
 							if (type.equalsIgnoreCase(Repository.S3)) {
 								if (Utils.getDBInstance().compareObject(jobId, path, size)) {
 									logger.warn("Ignored because it is the same as the target object. path : {}, versionId : {}, size : {}, etag : {}", path, versionId, size, etag);
-									Utils.updateSkipObject(jobId, path, versionId);
 									return MoveResult.SKIP;
 								}
 							} else if (type.equalsIgnoreCase(Repository.IFS_FILE)) {
 								logger.debug("path : {}", targetPath);
 								if (Utils.getDBInstance().compareObject(jobId, targetPath, size)) {
 									logger.warn("Ignored because it is the same as the target object. path : {}, versionId : {}, size : {}, etag : {}", path, versionId, size, etag);
-									Utils.updateSkipObject(jobId, path, versionId);
 									return MoveResult.SKIP;
 								}
 							}
@@ -415,14 +408,12 @@ public class ObjectMover {
 							if (type.equalsIgnoreCase(Repository.S3)) {
 								if (Utils.getDBInstance().isExistObject(jobId, path)) {
 									logger.warn("Ignored because it is the same as the target object. path : {}, versionId : {}, size : {}, etag : {}", path, versionId, size, etag);
-									Utils.updateSkipObject(jobId, path, versionId);
 									return MoveResult.SKIP;
 								}
 							} else if (type.equalsIgnoreCase(Repository.IFS_FILE)) {
 								logger.debug("path : {}", targetPath);
 								if (Utils.getDBInstance().isExistObject(jobId, targetPath)) {
 									logger.warn("Ignored because it is the same as the target object. path : {}, versionId : {}, size : {}, etag : {}", path, versionId, size, etag);
-									Utils.updateSkipObject(jobId, path, versionId);
 									return MoveResult.SKIP;
 								}
 							}
@@ -565,7 +556,6 @@ public class ObjectMover {
 								targetRepository.setAcl(targetS3Client, targetBucket, targetPath, putObjectResult.getVersionId(), acl);
 							} else {
 								logger.info("Ignore this object because Because it is a directory with versionid, path : {}, versionId : {}", path, versionId);
-								Utils.updateSkipObject(jobId, path, versionId);
 								return MoveResult.SKIP;
 							}
 						}
@@ -585,6 +575,9 @@ public class ObjectMover {
 				Utils.logging(logger, ace);
 				logger.warn("{} {}", path, ace.getMessage());
 				return MoveResult.MOVE_FAILURE;
+			} catch (MoverDbException e) {
+				// DB 오류는 옮기기 실패가 아니다. 다시 시도해도 실패했으니 job 을 멈춘다(JobFailure 에 이미 적혀 있다).
+				throw e;
 			} catch (Exception e) {
 				Utils.logging(logger, e);
 				return MoveResult.MOVE_FAILURE;
@@ -609,18 +602,13 @@ public class ObjectMover {
 				MDC.clear();
 				MDC.put("logFileName", "ifs_mover." + jobId + ".log");
 
-				long maxSequence = Utils.getDBInstance().getMaxSequence(jobId);
+				// DB 를 못 읽으면 예외가 난다. 예전에는 0·빈 목록을 돌려받아 그 구간을 건너뛰고 job 을 COMPLETE 로 끝냈다.
+				long maxSequence = Utils.getDBInstance().getMaxSequence(jobId, isRerun);
 				long sequence = threadNumber * GET_OBJECTS_LIMIT;
 
-				while (true) {
+				while (!JobFailure.isFailed()) {
 					long start = System.currentTimeMillis();
-					List<MoveData> moveList = null;
-					if (!isRerun) {
-						moveList = Utils.getDBInstance().getToMoveObjectsInfo(jobId, sequence, GET_OBJECTS_LIMIT);
-					} else {
-						moveList = Utils.getDBInstance().getToRerunObjectsInfo(jobId, sequence, GET_OBJECTS_LIMIT);
-					}
-						
+					List<MoveData> moveList = Utils.getDBInstance().getObjects(jobId, isRerun, sequence, GET_OBJECTS_LIMIT);
 					long end = System.currentTimeMillis();
 					logger.info("getToMoveObjectsInfo : {}ms, list size : {}", end - start, moveList.size());
 					
@@ -630,6 +618,9 @@ public class ObjectMover {
 
 					start = System.currentTimeMillis();
 					for (MoveData moveData : moveList) {
+						if (JobFailure.isFailed()) {
+							break;
+						}
 						boolean skipCheck = moveData.isSkipCheck();
 						if (skipCheck) {
 							continue;
@@ -677,7 +668,7 @@ public class ObjectMover {
 							} else {
 								logger.info("move success : {}", path);
 							}
-							Utils.updateJobResult(jobId, true, path, versionId, size, isRerun);
+							Utils.getDBInstance().updateJobResult(jobId, true, path, versionId, size, isRerun);
 							break;
 						case MOVE_FAILURE:
 							if (versionId != null && !versionId.isEmpty()) {
@@ -685,7 +676,7 @@ public class ObjectMover {
 							} else {
 								logger.error("move failed : {}", path);
 							}
-							Utils.updateJobResult(jobId, false, path, versionId, size, isRerun);
+							Utils.getDBInstance().updateJobResult(jobId, false, path, versionId, size, isRerun);
 							break;
 						case DELETE_SUCCESS:
 							if (versionId != null && !versionId.isEmpty()) {
@@ -693,7 +684,7 @@ public class ObjectMover {
 							} else {
 								logger.info("delete success : {}", path);
 							}
-							Utils.getDBInstance().updateJobDeleted(jobId, size);
+							Utils.getDBInstance().updateDeleted(jobId, path, versionId, size, isRerun);
 							break;
 						case SKIP:
 							if (versionId != null && !versionId.isEmpty()) {
@@ -701,7 +692,7 @@ public class ObjectMover {
 							} else {
 								logger.info("skip : {}", path);
 							}
-							Utils.updateJobSkipInfo(jobId, size);
+							Utils.getDBInstance().updateSkipObject(jobId, path, versionId, size, isRerun);
 							break;
 						default:
 							break;
@@ -731,10 +722,10 @@ public class ObjectMover {
 				}
 
 				logger.info("thread-{} finished", threadNumber);
-
-				
 			} catch (Exception e) {
+				// 이 스레드가 맡은 구간이 남은 채로 끝난다. job 을 COMPLETE 로 끝내지 않게 적는다.
 				Utils.logging(logger, e);
+				JobFailure.fail("mover thread-" + threadNumber + " : " + e.getMessage());
 			} finally {
 				MDC.remove("logFileName");
 			}
@@ -764,17 +755,17 @@ public class ObjectMover {
 					} else {
 						logger.info("move success : {}", path);
 					}
-					Utils.updateJobResult(jobId, true, path, versionId, size, isRerun);
+					Utils.getDBInstance().updateJobResult(jobId, true, path, versionId, size, isRerun);
 					break;
 				case MOVE_FAILURE:
 					logger.error("move failed : {}", path);
-					Utils.updateJobResult(jobId, false, path, versionId, size, isRerun);
+					Utils.getDBInstance().updateJobResult(jobId, false, path, versionId, size, isRerun);
 					break;
 				case DELETE_SUCCESS:
-					Utils.getDBInstance().updateJobDeleted(jobId, size);
+					Utils.getDBInstance().updateDeleted(jobId, path, versionId, size, isRerun);
 					break;
 				case SKIP:
-					Utils.updateJobSkipInfo(jobId, size);
+					Utils.getDBInstance().updateSkipObject(jobId, path, versionId, size, isRerun);
 					break;
 				default:
 					break;
@@ -807,17 +798,17 @@ public class ObjectMover {
 
 				switch (retryMoveObject(path, isDelete, isLatest, isFile, versionId, etag, multipartInfo, size)) {
 				case MOVE_SUCCESS:
-					Utils.updateJobResult(jobId, true, path, versionId, size, isRerun);
+					Utils.getDBInstance().updateJobResult(jobId, true, path, versionId, size, isRerun);
 					break;
 				case MOVE_FAILURE:
 					logger.error("move failed : {}", path);
-					Utils.updateJobResult(jobId, false, path, versionId, size, isRerun);
+					Utils.getDBInstance().updateJobResult(jobId, false, path, versionId, size, isRerun);
 					break;
 				case DELETE_SUCCESS:
-					Utils.getDBInstance().updateJobDeleted(jobId, size);
+					Utils.getDBInstance().updateDeleted(jobId, path, versionId, size, isRerun);
 					break;
 				case SKIP:
-					Utils.updateJobSkipInfo(jobId, size);
+					Utils.getDBInstance().updateSkipObject(jobId, path, versionId, size, isRerun);
 					break;
 				default:
 					break;

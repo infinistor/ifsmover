@@ -18,8 +18,10 @@ import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 import org.json.simple.JSONObject;
 import org.slf4j.Logger;
@@ -76,10 +78,13 @@ import ifs_mover.Config;
 import ifs_mover.MoveData;
 import ifs_mover.SyncMode;
 import ifs_mover.Utils;
-import ifs_mover.db.MariaDB;
+import ifs_mover.JobFailure;
+import ifs_mover.db.ObjectRow;
 
 public class IfsS3 implements Repository, S3 {
 	private static final Logger logger = LoggerFactory.getLogger(IfsS3.class);
+	private static final int LISTING_THREADS = 10;
+	private static final int LISTING_QUEUE = 20;
 	private String jobId;
 	private boolean isSource;
     private Config  config;
@@ -529,6 +534,26 @@ public class IfsS3 implements Repository, S3 {
 		return true;
 	}
 
+	// 목록 페이지를 DB 에 넣는 스레드. 대기열을 두어 S3 목록이 DB 보다 빠를 때 메모리에 페이지가 끝없이 쌓이지 않게 한다
+	// (대기열이 차면 목록을 읽는 스레드가 직접 넣는다).
+	private static ExecutorService newListingExecutor() {
+		return new ThreadPoolExecutor(LISTING_THREADS, LISTING_THREADS, 0L, TimeUnit.MILLISECONDS,
+				new ArrayBlockingQueue<Runnable>(LISTING_QUEUE), new ThreadPoolExecutor.CallerRunsPolicy());
+	}
+
+	// 목록 넣기가 실패했으면 job 을 ERROR 로 하고 끝낸다(S3 목록 실패와 같은 처리).
+	private void failIfListingFailed() {
+		if (JobFailure.isFailed()) {
+			logger.error("make object list failed : {}", JobFailure.reason());
+			try {
+				Utils.getDBInstance().insertErrorJob(jobId, JobFailure.reason());
+			} catch (RuntimeException e) {
+				logger.error("failed to record job error : {}", e.getMessage());
+			}
+			System.exit(-1);
+		}
+	}
+
     @Override
     public void makeObjectList(boolean isRerun, boolean targetVersioning) {
 		this.targetVersioning = targetVersioning;
@@ -537,7 +562,7 @@ public class IfsS3 implements Repository, S3 {
 
 	private void objectList(boolean isRerun) {
 		long count = 0L;
-		ExecutorService executor = Executors.newFixedThreadPool(10);
+		ExecutorService executor = newListingExecutor();
 		logger.info("rerun : {}", isRerun);
 		try {
 			if (!targetVersioning) {
@@ -555,7 +580,7 @@ public class IfsS3 implements Repository, S3 {
 					DBWorker dbworker = new DBWorker(isRerun, false, false, jobId, objectListing);
 					executor.execute(dbworker);
 					request.setMarker(objectListing.getNextMarker());
-				} while (objectListing.isTruncated());
+				} while (objectListing.isTruncated() && !JobFailure.isFailed());
 			} else {
 				if (isVersioning) {
 					ListVersionsRequest request = null;
@@ -575,7 +600,7 @@ public class IfsS3 implements Repository, S3 {
 						request.setVersionIdMarker(listing.getNextVersionIdMarker());
 						logger.info("next key marker : {}", listing.getNextKeyMarker());
 						logger.info("next version id marker : {}", listing.getNextVersionIdMarker());
-					} while (listing.isTruncated());
+					} while (listing.isTruncated() && !JobFailure.isFailed());
 				} else {
 					ListObjectsRequest request = null;
 					if (config.getPrefix() != null && !config.getPrefix().isEmpty()) {
@@ -591,7 +616,7 @@ public class IfsS3 implements Repository, S3 {
 						DBWorker dbworker = new DBWorker(isRerun, false, false, jobId, objectListing);
 						executor.execute(dbworker);
 						request.setMarker(objectListing.getNextMarker());
-					} while (objectListing.isTruncated());
+					} while (objectListing.isTruncated() && !JobFailure.isFailed());
 				}
 			}
 			executor.shutdown();
@@ -602,6 +627,7 @@ public class IfsS3 implements Repository, S3 {
 					e.printStackTrace();
 				}
 			}
+			failIfListingFailed();
 		} catch (AmazonServiceException ase) {
 			Utils.logging(logger, ase);
 			logger.error("{} - {}", ase.getErrorCode(), ase.getMessage());
@@ -931,51 +957,27 @@ public class IfsS3 implements Repository, S3 {
 			this.moveList = list;
 		}
 
+		// 한 페이지를 목록에 넣고 JOB 카운터를 더한다(한 트랜잭션). 실패하면 JobFailure 에 적는다.
+		// 예전에는 넣기가 실패해도 카운터를 더했고, 그 페이지는 목록에서 빠진 채 job 이 끝났다.
 		@Override
 		public void run() {
-			long size = 0L;
-			if (isRerun) {
-				if (isVersioning) {
-					size = Utils.insertRerunObjectVersion(jobId, versionListing);
-					Utils.updateJobRerunInfo(jobId, versionListing.getVersionSummaries().size(), size);
-				} else {
-					size = Utils.insertRerunObject(jobId, objectListing);
-					Utils.updateJobRerunInfo(jobId, objectListing.getObjectSummaries().size(), size);
-				}
-			} else {
-				if (isVersioning) {
-					size = Utils.insertMoveObjectVersion(jobId, versionListing);
-					Utils.updateJobInfo(jobId, versionListing.getVersionSummaries().size(), size);
-				} else {
-					if (isInventoryFile) {
-						size = Utils.insertMoveObject(jobId, moveList);
-					} else {
-						size = Utils.insertMoveObject(jobId, objectListing);
-					}
-					Utils.updateJobInfo(jobId, objectListing.getObjectSummaries().size(), size);
-				}
+			if (JobFailure.isFailed()) {
+				return;
 			}
-		}
-	}
-
-	class DBWorkerTaget implements Runnable {
-		private String jobId;
-		private String path;
-		private String versionId;
-		private long size;
-		private String etag;
-
-		DBWorkerTaget(String jobId, String path, String versionId, long size, String etag) {
-			this.jobId = jobId;
-			this.path = path;
-			this.versionId = versionId;
-			this.size = size;
-			this.etag = etag;
-		}
-
-		@Override
-		public void run() {
-			Utils.insertTargetObject(jobId, path, versionId, size, etag);
+			try {
+				List<ObjectRow> rows;
+				if (isInventoryFile) {
+					rows = ObjectRow.of(moveList);
+				} else if (isVersioning) {
+					rows = ObjectRow.of(versionListing);
+				} else {
+					rows = ObjectRow.of(objectListing);
+				}
+				Utils.getDBInstance().addObjects(jobId, isRerun, rows);
+			} catch (RuntimeException e) {
+				Utils.logging(logger, e);
+				JobFailure.fail("make object list : " + e.getMessage());
+			}
 		}
 	}
 
@@ -989,8 +991,7 @@ public class IfsS3 implements Repository, S3 {
 	@Override
 	public void makeTargetObjectList(boolean targetVersioning) {
 		if (config.isTargetSync()) {
-			ExecutorService executor = Executors.newFixedThreadPool(1000);
-			
+			// 페이지마다 한 번에 넣는다. 예전에는 객체마다 스레드(최대 1000개)를 띄워 한 줄씩 넣었다.
 			try {
 				if (!targetVersioning) {
 					ListObjectsRequest request = null;
@@ -1002,10 +1003,7 @@ public class IfsS3 implements Repository, S3 {
 					ObjectListing result;
 					do {
 						result = client.listObjects(request);
-						for (S3ObjectSummary objectSummary : result.getObjectSummaries()) {		
-							DBWorkerTaget dbworker = new DBWorkerTaget(jobId, objectSummary.getKey(), "null", objectSummary.getSize(), objectSummary.getETag());
-							executor.execute(dbworker);
-						}
+						Utils.getDBInstance().addTargetObjects(jobId, ObjectRow.of(result));
 						request.setMarker(result.getNextMarker());
 					} while (result.isTruncated());
 				} else {
@@ -1018,23 +1016,16 @@ public class IfsS3 implements Repository, S3 {
 					VersionListing listing = null;
 					do {
 						listing = client.listVersions(request);
-						for (S3VersionSummary versionSummary : listing.getVersionSummaries()) {
-							if (!versionSummary.isDeleteMarker()) {
-								DBWorkerTaget dbworker = new DBWorkerTaget(jobId, versionSummary.getKey(), versionSummary.getVersionId(), versionSummary.getSize(), versionSummary.getETag());
-								executor.execute(dbworker);
+						List<ObjectRow> rows = new ArrayList<ObjectRow>();
+						for (ObjectRow row : ObjectRow.of(listing)) {
+							if (!row.isDelete) {
+								rows.add(row);
 							}
 						}
+						Utils.getDBInstance().addTargetObjects(jobId, rows);
 						request.setKeyMarker(listing.getNextKeyMarker());
 						request.setVersionIdMarker(listing.getNextVersionIdMarker());
 					} while (listing.isTruncated());
-				}
-				executor.shutdown();
-				while (!executor.isTerminated()) {
-					try {
-						Thread.sleep(10);
-					} catch (InterruptedException e) {
-						e.printStackTrace();
-					}
 				}
 			} catch (AmazonServiceException ase) {
 				Utils.logging(logger, ase);
@@ -1172,7 +1163,7 @@ public class IfsS3 implements Repository, S3 {
 
 	private void objectList(boolean isRerun, String inventoryFileName) {
 		long count = 0L;
-		ExecutorService executor = Executors.newFixedThreadPool(10);
+		ExecutorService executor = newListingExecutor();
 		logger.info("rerun : {}", isRerun);
 
 		File file = new File(inventoryFileName);
@@ -1200,6 +1191,10 @@ public class IfsS3 implements Repository, S3 {
 					list = new ArrayList<MoveData>();
 				}
 			}
+			// 마지막 1000개 미만 묶음. 예전에는 넣지 않아서 끝부분 객체가 목록에서 빠졌다.
+			if (!list.isEmpty()) {
+				executor.execute(new DBWorker(isRerun, false, true, jobId, list));
+			}
 			executor.shutdown();
 			while (!executor.isTerminated()) {
 				try {
@@ -1208,6 +1203,7 @@ public class IfsS3 implements Repository, S3 {
 					e.printStackTrace();
 				}
 			}
+			failIfListingFailed();
 		} catch (IOException e) {
 			logger.error("inventory file read failed. {}", e.getMessage());
 		}
@@ -1228,7 +1224,7 @@ public class IfsS3 implements Repository, S3 {
 		// 			DBWorker dbworker = new DBWorker(isRerun, false, jobId, objectListing);
 		// 			executor.execute(dbworker);
 		// 			request.setMarker(objectListing.getNextMarker());
-		// 		} while (objectListing.isTruncated());
+		// 		} while (objectListing.isTruncated() && !JobFailure.isFailed());
 		// 	} else {
 		// 		if (isVersioning) {
 		// 			ListVersionsRequest request = null;
@@ -1264,7 +1260,7 @@ public class IfsS3 implements Repository, S3 {
 		// 				DBWorker dbworker = new DBWorker(isRerun, false, jobId, objectListing);
 		// 				executor.execute(dbworker);
 		// 				request.setMarker(objectListing.getNextMarker());
-		// 			} while (objectListing.isTruncated());
+		// 			} while (objectListing.isTruncated() && !JobFailure.isFailed());
 		// 		}
 		// 	}
 		// 	executor.shutdown();

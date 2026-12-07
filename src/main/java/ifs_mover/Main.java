@@ -30,7 +30,7 @@ import org.slf4j.MDC;
 import com.amazonaws.services.s3.internal.SkipMd5CheckStrategy;
 import com.google.common.base.Strings;
 
-import ifs_mover.db.MariaDB;
+import ifs_mover.db.MoverDB;
 import ifs_mover.repository.Repository;
 
 public class Main {
@@ -140,26 +140,30 @@ public class Main {
 			logger.info("jobId = {}, requestId = {}", jobId, requestId);
 
 			writeJobID(jobId, requestId);
-			logger.info("create jobid table ...");
-			Utils.getDBInstance().createMoveObjectTable(jobId);
-			Utils.getDBInstance().createTargetObjectTable(jobId);
-			
 			MDC.put("logFileName", "ifs_mover." + jobId + ".log");
 			logger.info("IFS_MOVER({}) MOVE START", pid);
-			ObjectMover objectMover = new ObjectMover.Builder(jobId)
-					.sourceConfig(options.getSourceConfig())
-					.targetConfig(options.getTargetConfig())
-					.moverConfig(config)
-					.threadCount(threadCount)
-					.type(options.getType())
-					.isRerun(false)
-					// .inventoryFileName(inventoryFileName)
-					.build();
-			objectMover.init();
-			Utils.getDBInstance().updateJobState(jobId, type);
-			objectMover.moveObjects();
-			Utils.getDBInstance().updateJobState(jobId, IMOptions.WORK_TYPE.COMPLETE);
-			Utils.getDBInstance().updateJobEnd(jobId);
+			try {
+				logger.info("create jobid table ...");
+				Utils.getDBInstance().createMoveObjectTable(jobId);
+				Utils.getDBInstance().createTargetObjectTable(jobId);
+
+				ObjectMover objectMover = new ObjectMover.Builder(jobId)
+						.sourceConfig(options.getSourceConfig())
+						.targetConfig(options.getTargetConfig())
+						.moverConfig(config)
+						.threadCount(threadCount)
+						.type(options.getType())
+						.isRerun(false)
+						// .inventoryFileName(inventoryFileName)
+						.build();
+				objectMover.init();
+				Utils.getDBInstance().updateJobState(jobId, type);
+				objectMover.moveObjects();
+			} catch (RuntimeException e) {
+				Utils.logging(logger, e);
+				JobFailure.fail(e.getMessage());
+			}
+			endJob(jobId, false);
 			logger.info(IFS_MOVER_END, pid);
 			break;
 			
@@ -194,14 +198,8 @@ public class Main {
 			logger.info("IFS_MOVER({}) REMOVE", pid);
 			jobId = options.getRemoveId();
 
-			if (Utils.getDBInstance().isExistMoveTable(config.getDatabase(), jobId)) {
-				Utils.getDBInstance().dropMoveObjectIndex(jobId);
-				Utils.getDBInstance().dropMoveObjectTable(jobId);
-			}
-			if (Utils.getDBInstance().isExistRerunTable(config.getDatabase(), jobId)) {
-				Utils.getDBInstance().dropRerunObjectIndex(jobId);
-				Utils.getDBInstance().dropRerunObjectTable(jobId);
-			}
+			Utils.getDBInstance().dropMoveObjectTable(jobId);
+			Utils.getDBInstance().dropRerunObjectTable(jobId);
 			Utils.getDBInstance().updateJobState(jobId, type);
 			logger.info(IFS_MOVER_END, pid);
 			break;
@@ -229,50 +227,48 @@ public class Main {
 				}
 			}
 
-			int job_state = Utils.getDBInstance().getJobState(jobId);
+			try {
+				int job_state = Utils.getDBInstance().getJobState(jobId);
 
-			Utils.getDBInstance().updateJobState(jobId, IMOptions.WORK_TYPE.RERUN);
-			if (Utils.getDBInstance().isExistMoveTable(config.getDatabase(), jobId)) {
-				// job complete
-				if (job_state == 4) {
-					if (Utils.getDBInstance().isExistRerunTable(config.getDatabase(), jobId)) {
-						Utils.getDBInstance().dropMoveObjectIndex(jobId);
+				Utils.getDBInstance().updateJobState(jobId, IMOptions.WORK_TYPE.RERUN);
+				if (!Utils.getDBInstance().isExistMoveTable(jobId)) {
+					logger.error("check job_id({}) : There is no move table.", jobId);
+					System.exit(-1);
+				}
+				if (Utils.getDBInstance().isExistRerunTable(jobId)) {
+					if (job_state == STATE_COMPLETE) {
+						// 지난 rerun 이 끝났다: 그 목록이 이제 "지난 목록"이다.
 						Utils.getDBInstance().dropMoveObjectTable(jobId);
 						Utils.getDBInstance().renameTable(jobId);
-					} 
-				} else {
-					if (Utils.getDBInstance().isExistRerunTable(config.getDatabase(), jobId)) {
-						Utils.getDBInstance().dropRerunObjectIndex(jobId);
+					} else {
+						// 지난 rerun 이 끝나지 못했다: 그 목록은 버리고 다시 만든다.
 						Utils.getDBInstance().dropRerunObjectTable(jobId);
 					}
 				}
 				Utils.getDBInstance().createRerunObjectTable(jobId);
-			} else {
-				logger.error("check job_id({}) : There is no move table.", jobId);
-				System.exit(-1);
+
+				ObjectMover rerunObjectMover = new ObjectMover.Builder(jobId)
+						.sourceConfig(options.getSourceConfig())
+						.targetConfig(options.getTargetConfig())
+						.moverConfig(config)
+						.threadCount(threadCount)
+						.type(job_type)
+						.isRerun(true)
+						// .inventoryFileName(inventoryFileName)
+						.build();
+
+				Utils.getDBInstance().updateJobStart(jobId);
+				Utils.getDBInstance().setProcessId(jobId, pid);
+				Utils.getDBInstance().updateJobRerun(jobId);
+
+				rerunObjectMover.init();
+				Utils.getDBInstance().updateJobState(jobId, IMOptions.WORK_TYPE.RERUN_MOVE);
+				rerunObjectMover.moveObjects();
+			} catch (RuntimeException e) {
+				Utils.logging(logger, e);
+				JobFailure.fail(e.getMessage());
 			}
-
-			ObjectMover rerunObjectMover = new ObjectMover.Builder(jobId)
-					.sourceConfig(options.getSourceConfig())
-					.targetConfig(options.getTargetConfig())
-					.moverConfig(config)
-					.threadCount(threadCount)
-					.type(job_type)
-					.isRerun(true)
-					// .inventoryFileName(inventoryFileName)
-					.build();
-
-			Utils.getDBInstance().updateJobStart(jobId);
-			Utils.getDBInstance().setProcessId(jobId, pid);
-			Utils.getDBInstance().updateJobRerun(jobId);
-			// Utils.getDBInstance().updateObjectsRerun(jobId);
-
-			rerunObjectMover.init();
-			Utils.getDBInstance().updateJobState(jobId, IMOptions.WORK_TYPE.RERUN_MOVE);
-			rerunObjectMover.moveObjects();
-			Utils.getDBInstance().deleteRerunTableForDeletedObjects(jobId);
-			Utils.getDBInstance().updateJobState(jobId, IMOptions.WORK_TYPE.COMPLETE);
-			Utils.getDBInstance().updateJobEnd(jobId);
+			endJob(jobId, true);
 			logger.info("IFS_MOVER({}) RERUN END", pid);
 			break;
 			
@@ -285,6 +281,26 @@ public class Main {
 		default:
 			System.exit(-1);
 		}
+	}
+
+	// job 을 끝낸다. 실패했으면(JobFailure) COMPLETE 가 아니라 ERROR 로 남기고 -1 로 끝낸다.
+	// 예전에는 DB 오류·작업 스레드 예외가 있어도 COMPLETE 로 끝나서 빠진 객체를 알 수 없었다.
+	private static void endJob(String jobId, boolean isRerun) {
+		if (JobFailure.isFailed()) {
+			logger.error("job {} failed : {}", jobId, JobFailure.reason());
+			try {
+				Utils.getDBInstance().insertErrorJob(jobId, JobFailure.reason());
+				Utils.getDBInstance().updateJobEnd(jobId);
+			} catch (RuntimeException e) {
+				logger.error("failed to record job error : {}", e.getMessage());
+			}
+			System.exit(-1);
+		}
+		if (isRerun) {
+			Utils.getDBInstance().deleteRerunTableForDeletedObjects(jobId);
+		}
+		Utils.getDBInstance().updateJobState(jobId, IMOptions.WORK_TYPE.COMPLETE);
+		Utils.getDBInstance().updateJobEnd(jobId);
 	}
 
 	private static void status(String markedJobId, String srcBucketName, String dstBucketName) {
@@ -333,24 +349,24 @@ public class Main {
 		}
 	
 		for (HashMap<String, Object> info : list) {
-			jobId = String.valueOf((int) info.get(MariaDB.JOB_TABLE_COLUMN_JOB_ID));
-			jobState = (int) info.get(MariaDB.JOB_TABLE_COLUMN_JOB_STATE);
-			jobType = (String) info.get(MariaDB.JOB_TABLE_COLUMN_JOB_TYPE);
-			sourcePoint = (String) info.get(MariaDB.JOB_TABLE_COLUMN_SOURCE_POINT);
-			targetPoint = (String) info.get(MariaDB.JOB_TABLE_COLUMN_TARGET_POINT);
-			objectsCount = (long) info.get(MariaDB.JOB_TABLE_COLUMN_OBJECTS_COUNT);
-			objectsSize = (long) info.get(MariaDB.JOB_TABLE_COLUMN_OBJECTS_SIZE);
-			movedObjectsCount = (long) info.get(MariaDB.JOB_TABLE_COLUMN_MOVED_OBJECTS_COUNT);
-			movedObjectsSize = (long) info.get(MariaDB.JOB_TABLE_COLUMN_MOVED_OBJECTS_SIZE);
-			failedCount = (long) info.get(MariaDB.JOB_TABLE_COLUMN_FAILED_COUNT);
-			failedSize = (long) info.get(MariaDB.JOB_TABLE_COLUMN_FAILED_SIZE);
-			skipObjectsCount = (long) info.get(MariaDB.JOB_TABLE_COLUMN_SKIP_OBJECTS_COUNT);
-			skipObjectsSize = (long) info.get(MariaDB.JOB_TABLE_COLUMN_SKIP_OBJECTS_SIZE);
-			deleteObjectCount = (long) info.get(MariaDB.JOB_TABLE_COLUMN_DELETE_OBJECT_COUNT);
-			deleteObjectSize = (long) info.get(MariaDB.JOB_TABLE_COLUMN_DELETE_OBJECT_SIZE);
-			startTime = (String) info.get(MariaDB.JOB_TABLE_COLUMN_START);
-			endTime = (String) info.get(MariaDB.JOB_TABLE_COLUMN_END);
-			errorDesc = (String) info.get(MariaDB.JOB_TABLE_COLUMN_ERROR_DESC);
+			jobId = String.valueOf((int) info.get(MoverDB.JOB_TABLE_COLUMN_JOB_ID));
+			jobState = (int) info.get(MoverDB.JOB_TABLE_COLUMN_JOB_STATE);
+			jobType = (String) info.get(MoverDB.JOB_TABLE_COLUMN_JOB_TYPE);
+			sourcePoint = (String) info.get(MoverDB.JOB_TABLE_COLUMN_SOURCE_POINT);
+			targetPoint = (String) info.get(MoverDB.JOB_TABLE_COLUMN_TARGET_POINT);
+			objectsCount = (long) info.get(MoverDB.JOB_TABLE_COLUMN_OBJECTS_COUNT);
+			objectsSize = (long) info.get(MoverDB.JOB_TABLE_COLUMN_OBJECTS_SIZE);
+			movedObjectsCount = (long) info.get(MoverDB.JOB_TABLE_COLUMN_MOVED_OBJECTS_COUNT);
+			movedObjectsSize = (long) info.get(MoverDB.JOB_TABLE_COLUMN_MOVED_OBJECTS_SIZE);
+			failedCount = (long) info.get(MoverDB.JOB_TABLE_COLUMN_FAILED_COUNT);
+			failedSize = (long) info.get(MoverDB.JOB_TABLE_COLUMN_FAILED_SIZE);
+			skipObjectsCount = (long) info.get(MoverDB.JOB_TABLE_COLUMN_SKIP_OBJECTS_COUNT);
+			skipObjectsSize = (long) info.get(MoverDB.JOB_TABLE_COLUMN_SKIP_OBJECTS_SIZE);
+			deleteObjectCount = (long) info.get(MoverDB.JOB_TABLE_COLUMN_DELETE_OBJECT_COUNT);
+			deleteObjectSize = (long) info.get(MoverDB.JOB_TABLE_COLUMN_DELETE_OBJECT_SIZE);
+			startTime = (String) info.get(MoverDB.JOB_TABLE_COLUMN_START);
+			endTime = (String) info.get(MoverDB.JOB_TABLE_COLUMN_END);
+			errorDesc = (String) info.get(MoverDB.JOB_TABLE_COLUMN_ERROR_DESC);
 	
 			if (jobState == STATE_REMOVE) {
 				continue;

@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.ArrayList;
 import java.util.List;
 
 import org.apache.commons.io.FilenameUtils;
@@ -31,9 +32,11 @@ import com.amazonaws.services.s3.model.Tag;
 import ifs_mover.Config;
 import ifs_mover.SyncMode;
 import ifs_mover.Utils;
-import ifs_mover.db.MariaDB;
+import ifs_mover.JobFailure;
+import ifs_mover.db.ObjectRow;
 
 public class IfsFile implements Repository {
+    private static final int LIST_BATCH = 1000;
     private static final Logger logger = LoggerFactory.getLogger(IfsFile.class);
     private String jobId;
     private boolean isSource;
@@ -92,126 +95,61 @@ public class IfsFile implements Repository {
 
     @Override
     public void makeObjectList(boolean isRerun, boolean targetVersioning) {
-        if (isRerun) {
-            objectListRerun(path);
-        } else {
-            objectList(path);
+        // rerun 도 S3 와 같다: 새 목록을 JOB_<id>_RERUN_OBJECTS 에 넣고 지난 목록과 path·mtime 으로 비교한다
+        // (ObjectMover.init 의 updateSkipRerun·checkDeleteObjectsForReRun).
+        // 예전 rerun 은 지난 목록(JOB_<id>_OBJECTS)을 skip_check = 1 로 고쳤는데, rerun 은 RERUN 목록만 읽고
+        // skip_check = 1 인 객체는 건너뛰어서 새 파일·바뀐 파일이 옮겨지지 않았다.
+        List<ObjectRow> rows = new ArrayList<ObjectRow>();
+        objectList(path, isRerun, rows);
+        Utils.getDBInstance().addObjects(jobId, isRerun, rows);
+    }
+
+    private void flushIfFull(boolean isRerun, List<ObjectRow> rows) {
+        if (rows.size() >= LIST_BATCH) {
+            Utils.getDBInstance().addObjects(jobId, isRerun, new ArrayList<ObjectRow>(rows));
+            rows.clear();
         }
     }
 
-    private void objectList(String dirPath) {
+    private void objectList(String dirPath, boolean isRerun, List<ObjectRow> rows) {
         File dir = new File(dirPath);
 		File[] files = dir.listFiles();
-		String filePath = "";
-		Path path;
-        
+		if (files == null) {
+			logger.warn("cannot list directory : {}", dirPath);
+			return;
+		}
+
 		for (int i = 0; i < files.length; i++) {
-			filePath = files[i].getPath();
-			path = Paths.get(filePath);
-			filePath = FilenameUtils.separatorsToSystem(filePath);
+			Path path = Paths.get(files[i].getPath());
+			String filePath = FilenameUtils.separatorsToSystem(files[i].getPath());
 			if (files[i].isDirectory()) {
-				Utils.insertMoveObject(jobId, false, "-", 0, filePath, null, null);
-				Utils.updateJobInfo(jobId, 0);
+				rows.add(ObjectRow.file(filePath, false, "-", 0));
+				flushIfFull(isRerun, rows);
 				if (!Files.isSymbolicLink(path)) {
-					objectList(files[i].getPath());
+					objectList(files[i].getPath(), isRerun, rows);
 				}
+				continue;
 			}
-			else {
-				BasicFileAttributes attr = null;
-				try {
-					attr = Files.readAttributes(path, BasicFileAttributes.class);
-				} catch (IOException e) {
-					if (files[i].exists()) {
-						Utils.insertMoveObject(jobId, true, "", files[i].length(), filePath, null, null);
-						Utils.updateJobInfo(jobId, files[i].length());
-					} else {
-						logger.warn("deleted : {}", files[i].getPath());
-					}
-					continue;
-				}
-				
+
+			String mtime;
+			try {
+				BasicFileAttributes attr = Files.readAttributes(path, BasicFileAttributes.class);
 				if (Files.isReadable(path)) {
-					Utils.insertMoveObject(jobId, true, attr.lastModifiedTime().toString(), files[i].length(), filePath, null, null);
-					Utils.updateJobInfo(jobId, files[i].length());
+					mtime = attr.lastModifiedTime().toString();
 				} else {
 					logger.warn("unreadable file : {}", files[i].getPath());
-					Utils.insertMoveObject(jobId, true, "", files[i].length(), filePath, null, null);
-					Utils.updateJobInfo(jobId, files[i].length());
+					mtime = "";
 				}
-			}
-		}
-        // DBManager.commit();
-    }
-
-    private void objectListRerun(String dirPath) {
-        File dir = new File(dirPath);
-		File[] files = dir.listFiles();
-		String filePath = "";
-		Path path;
-		String mTime = "";
-		int state = 0;
-		for (int i = 0; i < files.length; i++) {
-			filePath = files[i].getPath();
-			path = Paths.get(filePath);
-			if (files[i].isDirectory()) { 
-				// state = DBManager.stateWhenExistObject(jobId, filePath);
-                state = Utils.getDBInstance().stateWhenExistObject(jobId, filePath);
-				if (state == -1) {
-					Utils.insertRerunMoveObject(jobId, false, "-", 0, filePath, null, null, null);
-					Utils.updateJobRerunInfo(jobId, 0);
-				} else if (state == 3) {
-					Utils.updateRerunSkipObject(jobId, filePath);
-					Utils.updateJobRerunSkipInfo(jobId, 0);
-				} else {
-					Utils.updateToMoveObject(jobId, "-", 0, filePath);
-					Utils.updateJobRerunInfo(jobId, 0);
-				}
-				
-				if (!Files.isSymbolicLink(path)) {
-					objectListRerun(files[i].getPath());
-				}
-			} else {
-				BasicFileAttributes attr = null;
-				try {
-					attr = Files.readAttributes(path, BasicFileAttributes.class);
-				} catch (IOException e) {
-					if (files[i].exists()) {
-						Utils.insertRerunMoveObject(jobId, true, "", files[i].length(), filePath, null, null, null);
-						Utils.updateJobRerunInfo(jobId, files[i].length());
-					} else {
-						logger.warn("deleted : {}", files[i].getPath());
-					}
+			} catch (IOException e) {
+				if (!files[i].exists()) {
+					logger.warn("deleted : {}", files[i].getPath());
 					continue;
 				}
-				// state = DBManager.stateWhenExistObject(jobId, filePath);
-                state = Utils.getDBInstance().stateWhenExistObject(jobId, filePath);
-				if (state == -1) {
-					Utils.insertRerunMoveObject(jobId, true, attr.lastModifiedTime().toString(), files[i].length(), filePath, null, null, null);
-					Utils.updateJobRerunInfo(jobId, files[i].length());
-				} else {
-					// mTime = DBManager.getMtime(jobId, filePath);
-                    mTime = Utils.getDBInstance().getMtime(jobId, filePath);
-					if (mTime != null) {
-						if (mTime.compareTo(attr.lastModifiedTime().toString()) == 0) {
-							if (state == 3) {
-								Utils.updateRerunSkipObject(jobId, filePath);
-								Utils.updateJobRerunSkipInfo(jobId, files[i].length());
-							} else {
-								Utils.updateToMoveObject(jobId, attr.lastModifiedTime().toString(), files[i].length(), filePath);
-								Utils.updateJobRerunInfo(jobId, files[i].length());
-							}
-						} else {
-							Utils.updateToMoveObject(jobId, attr.lastModifiedTime().toString(), files[i].length(), filePath);
-							Utils.updateJobRerunInfo(jobId, files[i].length());
-						}
-					} else {
-						Utils.updateToMoveObject(jobId, attr.lastModifiedTime().toString(), files[i].length(), filePath);
-						Utils.updateJobRerunInfo(jobId, files[i].length());
-					}
-				}
+				mtime = "";
 			}
+			rows.add(ObjectRow.file(filePath, true, mtime, files[i].length()));
+			flushIfFull(isRerun, rows);
 		}
-        // DBManager.commit();
     }
 
     @Override

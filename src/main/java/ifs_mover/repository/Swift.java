@@ -40,7 +40,8 @@ import com.amazonaws.services.s3.model.Tag;
 import ifs_mover.Config;
 import ifs_mover.SyncMode;
 import ifs_mover.Utils;
-import ifs_mover.db.MariaDB;
+import ifs_mover.JobFailure;
+import ifs_mover.db.ObjectRow;
 
 public class Swift implements Repository {
     private static final Logger logger = LoggerFactory.getLogger(Swift.class);
@@ -290,11 +291,9 @@ public class Swift implements Repository {
 
     @Override
     public void makeObjectList(boolean isRerun, boolean targetVersioning) {
-        if (isRerun) {
-			objectListRerun();
-		} else {
-			objectList();
-		}
+        // rerun 도 S3 와 같다: 새 목록을 JOB_<id>_RERUN_OBJECTS 에 넣고 지난 목록과 path·mtime 으로 비교한다
+        // (ObjectMover.init 의 updateSkipRerun·checkDeleteObjectsForReRun).
+        objectList(isRerun);
     }
 
     private List<? extends SwiftContainer> containersList(ContainerListOptions options) {
@@ -337,8 +336,9 @@ public class Swift implements Repository {
         }
     }
     
-    private void objectList() {
+    private void objectList(boolean isRerun) {
         long count = 0;
+        List<ObjectRow> rows = new ArrayList<ObjectRow>();
 
         List<? extends SwiftContainer> containers = null;
         List<? extends SwiftObject> objs = null;
@@ -421,17 +421,12 @@ public class Swift implements Repository {
                             } while (object != null);
                         }
                         count++;
-                        Utils.insertMoveObjectVersion(jobId, !obj.isDirectory(),  
-                            obj.getLastModified().toString(),
-                            size,
-                            container.getName() + "/" + obj.getName(), 
-                            "",
-                            obj.getETag(),
-                            meta.get(MULTIPART_INFO),
-                            json.toString(),
-                            false,
-                            true);
-                        Utils.updateJobInfo(jobId, size);
+                        rows.add(new ObjectRow(container.getName() + "/" + obj.getName(), !obj.isDirectory(),
+                            obj.getLastModified().toString(), size, null, obj.getETag(), meta.get(MULTIPART_INFO), false, true));
+                        if (rows.size() >= OBJECT_LIST_LIMIT) {
+                            Utils.getDBInstance().addObjects(jobId, isRerun, rows);
+                            rows = new ArrayList<ObjectRow>();
+                        }
 /*
                         OSClientV3 v3 = OSFactory.builderV3()
                             .endpoint(config.getAuthEndpoint())
@@ -447,6 +442,7 @@ public class Swift implements Repository {
                 } while (objs.size() >= OBJECT_LIST_LIMIT);
             }
         } while (containers.size() >= CONTAINER_LIST_LIMIT);
+        Utils.getDBInstance().addObjects(jobId, isRerun, rows);
 
         if (count == 0) {
             logger.error("Doesn't havn an object.");
@@ -456,117 +452,6 @@ public class Swift implements Repository {
         }
     }
 
-    private void objectListRerun() {
-        long state = 0;
-
-        List<? extends SwiftContainer> containers = null;
-        List<? extends SwiftObject> objs = null;
-        Map<String, String> meta = null;
-        List<String> listContainer = new ArrayList<String>();
-        if (config.getContainer() != null && !config.getContainer().isEmpty()) {
-            String[] configContainers = config.getContainer().split(",", 0);
-            for (int i = 0; i < configContainers.length; i++) {
-                listContainer.add(configContainers[i]);
-            }
-        }
-        ContainerListOptions containerListOptions = ContainerListOptions.create().limit(CONTAINER_LIST_LIMIT);
-        do {
-            containers = containersList(containerListOptions);
-
-            if (!containers.isEmpty()) {
-                containerListOptions.marker(containers.get(containers.size() - 1).getName());
-            }
-            for (SwiftContainer container : containers) {
-                if (container.getName().contains(SEGMENTS)) {
-                    continue;
-                }
-                
-                if (listContainer.size() > 0) {
-                    boolean isCheck = false;
-                    for (String containerName : listContainer) {
-                        if (container.getName().equals(containerName)) {
-                            isCheck = true;
-                            break;
-                        }
-                    }
-                    if (!isCheck) {
-                        continue;
-                    }
-                }
-
-                ObjectListOptions listOptions = ObjectListOptions.create().limit(OBJECT_LIST_LIMIT);
-                if (config.getPrefix() != null && !config.getPrefix().isEmpty()) {
-                    listOptions.startsWith(config.getPrefix());
-                }
-
-                do {
-                    objectList(container.getName(), listOptions);
-                    if (!objs.isEmpty()) {
-                        listOptions.marker(objs.get(objs.size() - 1).getName());
-                    }
-                    
-                    for (SwiftObject obj : objs) {
-                        meta = getObjectMetadata(obj.getContainerName(), obj.getName());
-                        long size = obj.getSizeInBytes();
-    
-                        JSONObject json = new JSONObject();
-                        for (String key : meta.keySet()) {
-                            if (key.equalsIgnoreCase(MULTIPART_INFO)
-                                || key.equalsIgnoreCase(X_TIMESTAMP)
-                                || key.equalsIgnoreCase(X_OPENSTACK_REQUEST_ID)
-                                || key.equalsIgnoreCase(X_TRANS_ID)
-                                || key.equalsIgnoreCase(MTIME)
-                                || key.equalsIgnoreCase(X_OBJECT_META_FILE)) {
-                                continue;
-                            }
-                            json.put(key, meta.get(key));
-                        }
-                        
-                        if (meta.get(MULTIPART_INFO) != null) {
-                            String[] path = meta.get(MULTIPART_INFO).split("/", 2);
-                            int i = 0;
-                            SwiftObject object = null;
-                            do {
-                                String partPath = String.format("%08d", i++);
-                                partPath = path[1] + partPath;
-                                
-                                object = getObject(path[0], partPath);
-                                if (object != null) {
-                                    size += object.getSizeInBytes();
-                                }
-                            } while (object != null);
-                        }
-
-                        // Map<String, String> info = DBManager.infoExistObject(jobId, obj.getName());
-                        Map<String, String> info = Utils.getDBInstance().infoExistObject(jobId, obj.getName());
-                        if (info.isEmpty()) {
-                            Utils.insertRerunMoveObjectVersion(jobId, !obj.isDirectory(), 
-                                obj.getLastModified().toString(),
-                                size,
-                                obj.getName(), 
-                                "",
-                                obj.getETag(),
-                                meta.get(MULTIPART_INFO),
-                                json.toString(),
-                                false,
-                                true);
-                            Utils.updateJobInfo(jobId, size);
-                        } else {
-                            state = Integer.parseInt(info.get("object_state"));
-                            String mTime = info.get("mtime");
-                            if (state == 3 && mTime.compareTo(obj.getLastModified().toString()) == 0) {	
-                                Utils.updateRerunSkipObjectVersion(jobId, obj.getName(), "", true);
-                                Utils.updateJobRerunSkipInfo(jobId, size);
-                            } else {
-                                Utils.updateToMoveObjectVersion(jobId, obj.getLastModified().toString(), size, obj.getName(), "");
-                                Utils.updateJobRerunInfo(jobId, size);
-                            }
-                        }
-                    }
-                } while (objs.size() >= OBJECT_LIST_LIMIT);
-            }
-        } while (containers.size() >= CONTAINER_LIST_LIMIT);
-    }
 
     @Override
     public List<String> getBucketList() {
