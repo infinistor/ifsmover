@@ -34,7 +34,6 @@ import ifs_mover.db.MoverDB;
 import ifs_mover.repository.Repository;
 
 public class Main {
-	private final static String VERSION = "0.3.0";
 
 	private static final Logger logger = LoggerFactory.getLogger(Main.class);
 	private static final String JOBID_PATH = "./.jobId";
@@ -74,11 +73,10 @@ public class Main {
 	private static final String FORMAT_B = "%-10s : %,14d/ %,10dB";
 
 	public static void main(String[] args) {
-		if (args.length == 1) {
-			if (args[0].equals("-v")) {
-				System.out.println("ifs_mover version : " + VERSION);
-				System.exit(0);
-			}
+		// java -jar ifs-mover.jar --version (예전 -v 도 받는다)
+		if (args.length == 1 && (args[0].equals("--version") || args[0].equals("-v"))) {
+			System.out.println(Version.line());
+			System.exit(0);
 		}
 		
 		IMOptions options = new IMOptions(args);
@@ -101,6 +99,7 @@ public class Main {
 		
 		MoverConfig config = MoverConfig.getInstance();
 		config.configure();
+		logger.info("{}", Version.line());
 		logger.info("db init ... pool size : {}", config.getDbPoolSize());
 		try {
 			Utils.getDBInstance().init(config.getDbHost(), config.getDbPort(), config.getDatabase(), config.getDbUser(), config.getDbPass(), config.getDbPoolSize());

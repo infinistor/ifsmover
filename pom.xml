@@ -3,7 +3,7 @@
   <groupId>co.kr.pspace</groupId>
   <artifactId>ifs_mover</artifactId>
   <packaging>jar</packaging>
-  <version>1.0.0</version>
+  <version>0.4.0</version>
 
   <properties>
     <slf4j.version>1.7.30</slf4j.version>
@@ -12,7 +12,37 @@
   
   <build>
     <sourceDirectory>src/main/java</sourceDirectory>
+    <!-- version.properties 에 pom 의 version 과 git 커밋·빌드 시각을 넣는다(java -jar ifs-mover.jar 에 version 옵션을 주면 출력). -->
+    <resources>
+        <resource>
+            <directory>src/main/resources</directory>
+            <filtering>true</filtering>
+        </resource>
+    </resources>
     <plugins>
+        <plugin>
+            <groupId>pl.project13.maven</groupId>
+            <artifactId>git-commit-id-plugin</artifactId>
+            <version>4.9.10</version>
+            <executions>
+                <execution>
+                    <goals>
+                        <goal>revision</goal>
+                    </goals>
+                </execution>
+            </executions>
+            <configuration>
+                <dotGitDirectory>${project.basedir}/.git</dotGitDirectory>
+                <!-- git 저장소가 아닌 곳(압축 소스)에서도 빌드는 되게 한다. 그때 커밋은 unknown 으로 나온다. -->
+                <failOnNoGitDirectory>false</failOnNoGitDirectory>
+                <dateFormat>yyyy-MM-dd'T'HH:mm:ssXXX</dateFormat>
+                <includeOnlyProperties>
+                    <includeOnlyProperty>^git.commit.id.abbrev$</includeOnlyProperty>
+                    <includeOnlyProperty>^git.dirty$</includeOnlyProperty>
+                    <includeOnlyProperty>^git.build.time$</includeOnlyProperty>
+                </includeOnlyProperties>
+            </configuration>
+        </plugin>
         <plugin>
             <groupId>org.apache.maven.plugins</groupId>
             <artifactId>maven-compiler-plugin</artifactId>
@@ -52,6 +82,8 @@
                         <goal>shade</goal>
                     </goals>
                     <configuration>
+                        <!-- 빌드 때 생기는 파일이라 만들지 않는다(저장소에 올라가 버전이 바뀔 때마다 같이 바뀌었다). -->
+                        <createDependencyReducedPom>false</createDependencyReducedPom>
                     </configuration>
                 </execution>
             </executions>
@@ -148,4 +180,4 @@
 			<version>3.4.5</version>
 		</dependency>
   </dependencies>
-</project>
+</project>

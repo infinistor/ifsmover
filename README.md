@@ -552,6 +552,15 @@ ifs_mover가 시작할 때 JOB 테이블을 만들고, job마다 객체 목록 �
 * ERROR로 끝난 job은 -rerun 으로 이어서 할 수 있습니다(이미 옮긴 객체는 건너뜀).
 
 
+## 버전 확인
+```sh
+# java -jar lib/ifs-mover.jar --version   (또는 ./ifs_mover --version)
+ifs-mover 0.4.0 (commit d17fb56, built 2026-12-07T19:30:00+09:00)
+```
+* `-v` 도 같습니다. 시작할 때 로그에도 같은 줄을 남깁니다.
+* 버전은 pom.xml 의 `<version>` 입니다. 배포할 때 이 값을 올립니다.
+* commit 은 빌드한 git 커밋입니다. 커밋하지 않은 변경이 있는 채로 빌드하면 `-dirty` 가 붙습니다. git 저장소가 아닌 곳에서 빌드하면 `unknown` 입니다.
+
 ## 로그 파일
 
 * 위치
