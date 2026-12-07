@@ -56,6 +56,7 @@ public class SqliteDB implements MoverDB {
 			+ "'job_id' INTEGER NOT NULL,\n"
 			+ "'job_state' INTEGER NOT NULL DEFAULT 0,\n"
 			+ "'pid' INTEGER NOT NULL,\n"
+			+ "'request_id' TEXT,\n"
 			+ "'job_type' TEXT NOT NULL,\n"
 			+ "'source_point' TEXT NOT NULL,\n"
 			+ "'target_point' TEXT NOT NULL, \n"
@@ -73,6 +74,12 @@ public class SqliteDB implements MoverDB {
 			+ "'end' TEXT,\n"
 			+ "'error_desc' TEXT,\n"
 			+ "PRIMARY KEY('job_id' AUTOINCREMENT));";
+
+	// request_id 가 없던 때 만든 JOB 테이블에 열을 붙인다.
+	private static final String SQL_JOB_TABLE_INFO = "PRAGMA table_info('JOB')";
+	private static final String SQL_ADD_REQUEST_ID_COLUMN = "ALTER TABLE JOB ADD COLUMN request_id TEXT";
+	private static final String SQL_CREATE_REQUEST_ID_INDEX = "CREATE INDEX IF NOT EXISTS idx_job_request_id ON JOB(request_id)";
+	private static final String SQL_GET_REQUEST_ID = "SELECT request_id FROM JOB WHERE job_id = ?";
 	
 	private static final String UPDATE_JOB_ID = "UPDATE JOB_";
 	private static final String INSERT_JOB_ID = "INSERT INTO JOB_";
@@ -97,9 +104,10 @@ public class SqliteDB implements MoverDB {
 	private static final String SQL_UPDATE_JOB_DELETED = "UPDATE JOB SET delete_objects_count = delete_objects_count + 1, delete_objects_size = delete_objects_size + ? WHERE job_id =  ?";
 	private static final String SQL_UPDATE_JOB_MOVED_COUNT = "UPDATE JOB SET moved_objects_count = moved_objects_count + ?, moved_objects_size = moved_objects_size + ? WHERE job_id = ?";
 	private static final String SQL_UPDATE_JOB_ERROR = "UPDATE JOB SET job_state = ?, error_desc = ? WHERE job_id = ";
-	private static final String SQL_INSERT_JOB = "INSERT INTO JOB(pid, job_type, source_point, target_point, start) VALUES(?, ?, ?, ?, datetime('now', 'localtime'))";
+	private static final String SQL_INSERT_JOB = "INSERT INTO JOB(request_id, pid, job_type, source_point, target_point, start) VALUES(?, ?, ?, ?, ?, datetime('now', 'localtime'))";
 	private static final String SQL_UPDATE_JOB_START = "UPDATE JOB SET start = datetime('now', 'localtime') WHERE job_id =";
-	private static final String SQL_UPDATE_JOB_END = "UPDATE JOB SET end = datetime('now', 'localtime') WHERE job_id =";
+	// 끝난 job 의 pid 를 0 으로 지운다. 남겨 두면 OS 가 그 pid 를 다른 프로세스에 다시 줬을 때 stop·rerun 이 그 프로세스를 가리킨다.
+	private static final String SQL_UPDATE_JOB_END = "UPDATE JOB SET end = datetime('now', 'localtime'), pid = 0 WHERE job_id =";
 	private static final String SQL_INIT_JOB_RERUN = "UPDATE JOB SET objects_count = 0, objects_size = 0, moved_objects_count = 0, moved_objects_size = 0, failed_count = 0, failed_size = 0, skip_objects_count = 0, skip_objects_size = 0, delete_objects_count = 0, delete_objects_size = 0 WHERE job_id = ";
 	private static final String SQL_INIT_MOVE_OBJECT_RERUN = "_OBJECTS SET skip_check = 0";
 	private static final String SQL_INSERT_MOVE_OBJECT = "_OBJECTS (path, object_state, isfile, mtime, size, etag, multipart_info, tag) VALUES(?, 1, ?, ?, ?, ?, ?, ?)";
@@ -122,7 +130,6 @@ public class SqliteDB implements MoverDB {
 	private static final String SQL_GET_OBJECT_STATE = "SELECT object_state FROM JOB_";
 	private static final String SQL_GET_OBJECT_INFO = "SELECT object_state, mtime, etag FROM JOB_";
 	private static final String SQL_SET_MOVE_OBJECT_INFO = "_OBJECTS SET mtime = ?, size = ? WHERE path = ?";
-	private static final String SQL_GET_JOB_ID = "SELECT job_id FROM JOB WHERE pid = ";
 	private static final String SQL_GET_JOB_TYPE = "SELECT job_type FROM JOB WHERE job_id = ";
 	private static final String SQL_GET_MTIME = "SELECT mtime FROM JOB_";
 	private static final String SQL_SET_PID = "UPDATE JOB SET pid = ";
@@ -176,6 +183,7 @@ public class SqliteDB implements MoverDB {
 		// TODO Auto-generated method stub
 		init();
 		createJobTable();
+		addRequestIdColumnIfMissing();
 	}
 
 	private static void init() {
@@ -245,39 +253,80 @@ public class SqliteDB implements MoverDB {
 		} 
 	}
 	
-	@Override
-	public void createJob(String pid, String select, Config sourceConfig, Config targetConfig) {
+	private static void addRequestIdColumnIfMissing() throws SQLException {
 		open();
-		try(PreparedStatement pstmt = con.prepareStatement(SQL_INSERT_JOB);) {
-			pstmt.setInt(1, Integer.parseInt(pid));
-			pstmt.setString(2, select);
-			if (IFS_FILE.compareToIgnoreCase(select) == 0) {
-				pstmt.setString(3, sourceConfig.getMountPoint() + sourceConfig.getPrefix());
-			} else {
-				pstmt.setString(3, sourceConfig.getBucket());
-			}
-			pstmt.setString(4, targetConfig.getBucket());
-			pstmt.executeUpdate();
-		} catch (SQLException e) {
-			logger.error(e.getMessage());
-		} 
-	}
-	
-	@Override
-	public String getJobId(String pid) {
-		String jobId = "";
-		open();
-		final String sql = SQL_GET_JOB_ID + pid;
+		boolean exists = false;
 		try (Statement stmt = con.createStatement();
-			 ResultSet rs = stmt.executeQuery(sql);) {
-			if (rs.next()) {
-				jobId = rs.getString(1);
+			 ResultSet rs = stmt.executeQuery(SQL_JOB_TABLE_INFO)) {
+			while (rs.next()) {
+				if (JOB_TABLE_COLUMN_REQUEST_ID.equalsIgnoreCase(rs.getString("name"))) {
+					exists = true;
+					break;
+				}
 			}
-		} catch (SQLException e) {
-			logger.error(e.getMessage());
-		} 
+		}
 
-		return jobId;
+		try (Statement stmt = con.createStatement()) {
+			if (!exists) {
+				logger.info("JOB table has no request_id column, adding it");
+				stmt.execute(SQL_ADD_REQUEST_ID_COLUMN);
+			}
+			stmt.execute(SQL_CREATE_REQUEST_ID_INDEX);
+		}
+	}
+
+	@Override
+	public long createJob(String requestId, String pid, String select, Config sourceConfig, Config targetConfig) throws Exception {
+		open();
+		try (PreparedStatement pstmt = con.prepareStatement(SQL_INSERT_JOB)) {
+			pstmt.setString(1, requestId);
+			pstmt.setInt(2, Integer.parseInt(pid));
+			pstmt.setString(3, select);
+			if (IFS_FILE.compareToIgnoreCase(select) == 0) {
+				pstmt.setString(4, sourceConfig.getMountPoint() + sourceConfig.getPrefix());
+			} else {
+				pstmt.setString(4, sourceConfig.getBucket());
+			}
+			pstmt.setString(5, targetConfig.getBucket());
+			pstmt.executeUpdate();
+		}
+
+		// 같은 연결에서 방금 넣은 행의 job_id(rowid)를 읽는다. 이 시점에는 main 스레드만 이 연결을 쓴다.
+		try (Statement stmt = con.createStatement();
+			 ResultSet rs = stmt.executeQuery("SELECT last_insert_rowid()")) {
+			if (rs.next() && rs.getLong(1) > 0) {
+				return rs.getLong(1);
+			}
+		}
+
+		throw new SQLException("INSERT INTO JOB did not return job_id");
+	}
+
+	@Override
+	public String getRequestId(String jobId) {
+		Connection con = getReadConnection();
+		if (con == null) {
+			return null;
+		}
+
+		try (PreparedStatement pstmt = con.prepareStatement(SQL_GET_REQUEST_ID)) {
+			pstmt.setLong(1, Long.parseLong(jobId));
+			try (ResultSet rs = pstmt.executeQuery()) {
+				if (rs.next()) {
+					return rs.getString(1);
+				}
+			}
+		} catch (SQLException | NumberFormatException e) {
+			logger.error("failed to get request_id of job {} : {}", jobId, e.getMessage());
+		} finally {
+			try {
+				con.close();
+			} catch (SQLException e) {
+				logger.error(e.getMessage());
+			}
+		}
+
+		return null;
 	}
 
 	@Override

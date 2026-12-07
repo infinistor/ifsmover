@@ -55,6 +55,7 @@ public class MariaDB implements MoverDB {
 			+ "`job_id` INT NOT NULL AUTO_INCREMENT,\n"
 			+ "`job_state` INT NOT NULL DEFAULT '0',\n"
 			+ "`pid` INT NOT NULL,\n"
+			+ "`request_id` VARCHAR(64) DEFAULT NULL,\n"
 			+ "`job_type` CHAR(5) NOT NULL,\n"
 			+ "`source_point` VARCHAR(1024) NOT NULL,\n"
 			+ "`target_point` VARCHAR(1024) NOT NULL, \n"
@@ -71,7 +72,15 @@ public class MariaDB implements MoverDB {
 			+ "`start` VARCHAR(128),\n"
 			+ "`end` VARCHAR(128),\n"
 			+ "`error_desc` VARCHAR(512),\n"
-			+ "PRIMARY KEY(`job_id`))ENGINE=InnoDB DEFAULT CHARSET=utf8;";
+			+ "PRIMARY KEY(`job_id`),\n"
+			+ "KEY `idx_job_request_id` (`request_id`))ENGINE=InnoDB DEFAULT CHARSET=utf8;";
+
+	// request_id 가 없던 때 만든 JOB 테이블에 열을 붙인다. JOB 은 job 마다 한 줄이라 작다.
+	private static final String SQL_COUNT_REQUEST_ID_COLUMN = "SELECT COUNT(*) FROM information_schema.COLUMNS"
+			+ " WHERE TABLE_SCHEMA = DATABASE() AND LOWER(TABLE_NAME) = 'job' AND COLUMN_NAME = 'request_id'";
+	private static final String SQL_ADD_REQUEST_ID_COLUMN = "ALTER TABLE JOB ADD COLUMN request_id VARCHAR(64) DEFAULT NULL AFTER pid,"
+			+ " ADD INDEX idx_job_request_id (request_id)";
+	private static final String SQL_GET_REQUEST_ID = "SELECT request_id FROM JOB WHERE job_id = ?";
 	
 	private static final String UPDATE_JOB_ID = "UPDATE JOB_";
 	private static final String INSERT_JOB_ID = "INSERT INTO JOB_";
@@ -101,9 +110,10 @@ public class MariaDB implements MoverDB {
 	// private static final String SQL_UPDATE_JOB_RERUN = "UPDATE JOB SET moved_objects_count = moved_objects_count + 1, moved_objects_size = moved_objects_size + ? WHERE job_id = ?";
 	private static final String SQL_UPDATE_JOB_DELETED = "UPDATE JOB SET delete_objects_count = delete_objects_count + 1, delete_objects_size = delete_objects_size + ? WHERE job_id =  ?";
 	private static final String SQL_UPDATE_JOB_ERROR = "UPDATE JOB SET job_state = ?, error_desc = ? WHERE job_id = ?";
-	private static final String SQL_INSERT_JOB = "INSERT INTO JOB(pid, job_type, source_point, target_point, start) VALUES(?, ?, ?, ?, now())";
+	private static final String SQL_INSERT_JOB = "INSERT INTO JOB(request_id, pid, job_type, source_point, target_point, start) VALUES(?, ?, ?, ?, ?, now())";
 	private static final String SQL_UPDATE_JOB_START = "UPDATE JOB SET start = now() WHERE job_id =";
-	private static final String SQL_UPDATE_JOB_END = "UPDATE JOB SET end = now() WHERE job_id =";
+	// 끝난 job 의 pid 를 0 으로 지운다. 남겨 두면 OS 가 그 pid 를 다른 프로세스에 다시 줬을 때 stop·rerun 이 그 프로세스를 가리킨다.
+	private static final String SQL_UPDATE_JOB_END = "UPDATE JOB SET end = now(), pid = 0 WHERE job_id =";
 	private static final String SQL_INIT_JOB_RERUN = "UPDATE JOB SET objects_count = 0, objects_size = 0, moved_objects_count = 0, moved_objects_size = 0, failed_count = 0, failed_size = 0, skip_objects_count = 0, skip_objects_size = 0, delete_objects_count = 0, delete_objects_size = 0 WHERE job_id = ";
 	private static final String SQL_INIT_MOVE_OBJECT_RERUN = "_OBJECTS SET skip_check = 0";
 	private static final String SQL_INSERT_MOVE_OBJECT = "_OBJECTS (path, object_state, isfile, mtime, size, etag, multipart_info) VALUES(?, 1, ?, ?, ?, ?, NULL)";
@@ -125,7 +135,6 @@ public class MariaDB implements MoverDB {
 	private static final String SQL_ORDER_BY_PATH = " ORDER BY path LIMIT ";
 	private static final String SQL_GET_OBJECT_STATE = "SELECT object_state FROM JOB_";
 	private static final String SQL_GET_OBJECT_INFO = "SELECT object_state, mtime, etag FROM JOB_";
-	private static final String SQL_GET_JOB_ID = "SELECT job_id FROM JOB WHERE pid = ";
 	private static final String SQL_GET_JOB_TYPE = "SELECT job_type FROM JOB WHERE job_id = ";
 	private static final String SQL_GET_MTIME = "SELECT mtime FROM JOB_";
 	private static final String SQL_SET_PID = "UPDATE JOB SET pid = ";
@@ -278,44 +287,79 @@ public class MariaDB implements MoverDB {
 	private void createTable() throws Exception {
 		String query = CREATE_JOB_TABLE;
 		execute(query, null);
+		addRequestIdColumnIfMissing();
 	}
 
-	@Override
-	public void createJob(String pid, String select, Config sourceConfig, Config targetConfig) {
-		List<Object> params = new ArrayList<Object>();
-		params.add(pid);
-		params.add(select);
-		if (IFS_FILE.compareToIgnoreCase(select) == 0) {
-			params.add(sourceConfig.getMountPoint() + sourceConfig.getPrefix());
-		} else {
-			params.add(sourceConfig.getBucket());
-		}
-		params.add(targetConfig.getBucket());
-
-		try {
-			execute(SQL_INSERT_JOB, params);
-		} catch (Exception e) {
-			logger.error(e.getMessage());
+	private boolean hasRequestIdColumn() throws SQLException {
+		try (Connection conn = ds.getConnection();
+			 PreparedStatement pstmt = conn.prepareStatement(SQL_COUNT_REQUEST_ID_COLUMN);
+			 ResultSet rs = pstmt.executeQuery()) {
+			return rs.next() && rs.getLong(1) > 0;
 		}
 	}
 
-	@Override
-	public String getJobId(String pid) {
-		List<HashMap<String, Object>> resultList = null;
-		String jobId = "";
-		final String sql = SQL_GET_JOB_ID + pid;
+	private void addRequestIdColumnIfMissing() throws SQLException {
+		if (hasRequestIdColumn()) {
+			return;
+		}
 
-		try {
-			resultList = select(sql, null);
-			if (resultList != null) {
-				jobId = String.valueOf((int)resultList.get(0).get("job_id"));
-				logger.info("jobId = {}", jobId);
+		logger.info("JOB table has no request_id column, adding it");
+		try (Connection conn = ds.getConnection();
+			 PreparedStatement pstmt = conn.prepareStatement(SQL_ADD_REQUEST_ID_COLUMN)) {
+			pstmt.execute();
+		} catch (SQLException e) {
+			// 같은 때 시작한 다른 ifs_mover 가 먼저 붙였으면 실패해도 된다.
+			if (hasRequestIdColumn()) {
+				return;
 			}
-		} catch (Exception e) {
-			logger.error(e.getMessage());
+			logger.error("failed to add request_id column to JOB : {}", e.getMessage());
+			throw e;
 		}
-		
-		return jobId;
+	}
+
+	@Override
+	public long createJob(String requestId, String pid, String select, Config sourceConfig, Config targetConfig) throws Exception {
+		String sourcePoint;
+		if (IFS_FILE.compareToIgnoreCase(select) == 0) {
+			sourcePoint = sourceConfig.getMountPoint() + sourceConfig.getPrefix();
+		} else {
+			sourcePoint = sourceConfig.getBucket();
+		}
+
+		try (Connection conn = ds.getConnection();
+			 PreparedStatement pstmt = conn.prepareStatement(SQL_INSERT_JOB, new String[] {JOB_TABLE_COLUMN_JOB_ID})) {
+			pstmt.setString(1, requestId);
+			pstmt.setInt(2, Integer.parseInt(pid));
+			pstmt.setString(3, select);
+			pstmt.setString(4, sourcePoint);
+			pstmt.setString(5, targetConfig.getBucket());
+			pstmt.executeUpdate();
+
+			try (ResultSet rs = pstmt.getGeneratedKeys()) {
+				if (rs.next()) {
+					return rs.getLong(1);
+				}
+			}
+		}
+
+		throw new SQLException("INSERT INTO JOB did not return job_id");
+	}
+
+	@Override
+	public String getRequestId(String jobId) {
+		try (Connection conn = ds.getConnection();
+			 PreparedStatement pstmt = conn.prepareStatement(SQL_GET_REQUEST_ID)) {
+			pstmt.setLong(1, Long.parseLong(jobId));
+			try (ResultSet rs = pstmt.executeQuery()) {
+				if (rs.next()) {
+					return rs.getString(1);
+				}
+			}
+		} catch (SQLException | NumberFormatException e) {
+			logger.error("failed to get request_id of job {} : {}", jobId, e.getMessage());
+		}
+
+		return null;
 	}
 
 	@Override

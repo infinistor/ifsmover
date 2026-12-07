@@ -39,6 +39,7 @@ public interface MoverDB {
 	public static final String JOB_TABLE_COLUMN_JOB_ID = "job_id";
 	public static final String JOB_TABLE_COLUMN_JOB_STATE = "job_state";
 	public static final String JOB_TABLE_COLUMN_PID = "pid";
+	public static final String JOB_TABLE_COLUMN_REQUEST_ID = "request_id";
 	public static final String JOB_TABLE_COLUMN_JOB_TYPE = "job_type";
 	public static final String JOB_TABLE_COLUMN_SOURCE_POINT = "source_point";
 	public static final String JOB_TABLE_COLUMN_TARGET_POINT = "target_point";
@@ -57,8 +58,11 @@ public interface MoverDB {
 	public static final String JOB_TABLE_COLUMN_ERROR_DESC = "error_desc";
 
     public void init(String dbUrl, String dbPort, String dbName, String userName, String passwd,  int poolSize) throws Exception;
-    public void createJob(String pid, String select, Config sourceConfig, Config targetConfig);
-    public String getJobId(String pid);
+    // JOB 행을 넣고 DB 가 순서대로 준 job_id 를 INSERT 결과에서 바로 돌려준다. 실패하면 예외를 던진다.
+    // pid 로 다시 찾지 않는다. pid 는 OS 가 다시 쓰므로 같은 pid 의 옛 job 이 잡힐 수 있다.
+    // requestId 는 ifsmoverRest 가 요청마다 만든 uuid 다. CLI 로 직접 돌리면 null 이다.
+    public long createJob(String requestId, String pid, String select, Config sourceConfig, Config targetConfig) throws Exception;
+    public String getRequestId(String jobId);
     public void createMoveObjectTable(String jobId);
     public void createRerunObjectTable(String jobId);
     public void createTargetObjectTable(String jobId);

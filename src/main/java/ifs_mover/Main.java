@@ -16,6 +16,10 @@ import java.io.FileWriter;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
 import java.lang.management.RuntimeMXBean;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.HashMap;
 import java.util.List;
 
@@ -34,6 +38,9 @@ public class Main {
 
 	private static final Logger logger = LoggerFactory.getLogger(Main.class);
 	private static final String JOBID_PATH = "./.jobId";
+	private static final String REST_SOURCE_CONF_PREFIX = "source-";
+	private static final int REQUEST_ID_MAX_LENGTH = 64;
+	private static final String IFS_MOVER_JAR = "ifs-mover.jar";
 	private static final int THREAD_COUNT = 5;
 	
 	private static final long UNIT_G = (1000 * 1000 * 1000);
@@ -121,10 +128,18 @@ public class Main {
 			break;
 			
 		case MOVE:
-			Utils.getDBInstance().createJob(pid, options.getType(), options.getSourceConfig(), options.getTargetConfig());
-			jobId = Utils.getDBInstance().getJobId(pid);
+			String requestId = requestIdFromSourceConf(options.getSourceConfPath());
+			try {
+				jobId = String.valueOf(Utils.getDBInstance().createJob(requestId, pid, options.getType(), options.getSourceConfig(), options.getTargetConfig()));
+			} catch (Exception e) {
+				logger.error("failed to create job : {}", e.getMessage());
+				System.out.println("Failed to create job : " + e.getMessage());
+				logger.info(IFS_MOVER_END, pid);
+				System.exit(-1);
+			}
+			logger.info("jobId = {}, requestId = {}", jobId, requestId);
 
-			writeJobID(jobId, options.getSourceConfPath());
+			writeJobID(jobId, requestId);
 			logger.info("create jobid table ...");
 			Utils.getDBInstance().createMoveObjectTable(jobId);
 			Utils.getDBInstance().createTargetObjectTable(jobId);
@@ -159,10 +174,14 @@ public class Main {
 				logger.info(IFS_MOVER_END, pid);
 				return;
 			}
-			
+
 			try {
-				Process p = Runtime.getRuntime().exec("kill -9 " + pidOfJob);
-				p.waitFor();
+				if (isProcessOfJob(pidOfJob, jobId, pid)) {
+					Process p = Runtime.getRuntime().exec("kill -9 " + pidOfJob);
+					p.waitFor();
+				} else {
+					logger.info("job {} : pid {} is not running this job, skip kill", jobId, pidOfJob);
+				}
 				Utils.getDBInstance().updateJobState(jobId, type);
 			} catch (InterruptedException | IOException e) {
 				logger.error("faild stop job : {} - {}", jobId, e.getMessage());
@@ -201,7 +220,7 @@ public class Main {
 
 			String pidOfRunJob = Utils.getDBInstance().getProcessId(jobId);
 			
-			if (pidOfRunJob != null) {
+			if (pidOfRunJob != null && isProcessOfJob(pidOfRunJob, jobId, pid)) {
 				try {
 					Process p = Runtime.getRuntime().exec("kill -9 " + pidOfRunJob);
 					p.waitFor();
@@ -578,25 +597,75 @@ public class Main {
 		}
 	}
 
-	private static void writeJobID(String jobID, String path) {
-		if (path.length() < 20) {
+	// ifsmoverRest 는 source 설정 파일을 "source-<uuid>" 이름으로 만들어 넘긴다. 그 uuid 를 요청 키(JOB.request_id)로 쓴다.
+	// CLI 로 직접 돌려서 이 모양이 아니면 null 이다.
+	private static String requestIdFromSourceConf(String path) {
+		if (path == null || !path.startsWith(REST_SOURCE_CONF_PREFIX)) {
+			return null;
+		}
+
+		String requestId = path.substring(REST_SOURCE_CONF_PREFIX.length());
+		if (requestId.isEmpty() || requestId.length() > REQUEST_ID_MAX_LENGTH) {
+			return null;
+		}
+		return requestId;
+	}
+
+	// .jobId<uuid> 파일은 옛 ifsmoverRest 호환용이다. 새 ifsmoverRest 는 JOB.request_id 로 찾는다.
+	// 임시 파일에 다 쓴 뒤 rename 해서, 읽는 쪽이 빈 파일을 보지 않게 한다.
+	private static void writeJobID(String jobID, String requestId) {
+		if (requestId == null) {
 			return;
 		}
 
-		String uuid = path.substring(7);
-		File file = new File(JOBID_PATH + uuid);
-        try {
-            if (!file.exists()) {
-                file.createNewFile();
-            }
-            FileWriter fw = new FileWriter(file);
-            fw.write(jobID);
-            fw.flush();
-            fw.close();
-        } catch (IOException e) {
-            logger.error(e.getMessage());
-            System.exit(-1);
-        }
+		File file = new File(JOBID_PATH + requestId);
+		File tmp = new File(JOBID_PATH + requestId + ".tmp");
+		try {
+			try (FileWriter fw = new FileWriter(tmp)) {
+				fw.write(jobID);
+			}
+			Files.move(tmp.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+		} catch (IOException e) {
+			// job 은 이미 DB 에 있고 request_id 로 찾을 수 있으니 이어서 진행한다.
+			logger.warn("failed to write job id file {} : {}", file.getPath(), e.getMessage());
+			tmp.delete();
+		}
+	}
+
+	// DB 에 남은 pid 를 죽이기 전에 그 프로세스가 정말 이 job 을 돌리는 ifs_mover 인지 /proc 에서 확인한다.
+	// pid 는 OS 가 다시 쓰므로, 끝났거나 죽은 job 의 pid 가 지금은 상관없는 프로세스일 수 있다.
+	// - ifs-mover.jar 로 돈 java 가 아니면 죽이지 않는다.
+	// - rerun 이면 "-rerun=<jobId>", ifsmoverRest 가 띄운 move 면 "-source=source-<request_id>" 인자가 있어야 한다.
+	// - CLI 로 띄운 move 는 request_id 가 없어 ifs-mover.jar 인지까지만 확인한다.
+	private static boolean isProcessOfJob(String pidOfJob, String jobId, String myPid) {
+		if (Strings.isNullOrEmpty(pidOfJob) || "0".equals(pidOfJob) || pidOfJob.equals(myPid)) {
+			return false;
+		}
+
+		byte[] raw;
+		try {
+			raw = Files.readAllBytes(Paths.get("/proc", pidOfJob, "cmdline"));
+		} catch (IOException | java.nio.file.InvalidPathException e) {
+			return false;
+		}
+
+		String requestId = Utils.getDBInstance().getRequestId(jobId);
+		boolean isMover = false;
+		boolean isThisJob = false;
+		for (String arg : new String(raw, StandardCharsets.UTF_8).split("\0")) {
+			if (arg.endsWith(IFS_MOVER_JAR)) {
+				isMover = true;
+			} else if (arg.equals("-rerun=" + jobId)) {
+				isThisJob = true;
+			} else if (requestId != null && arg.equals("-source=" + REST_SOURCE_CONF_PREFIX + requestId)) {
+				isThisJob = true;
+			}
+		}
+
+		if (!isMover) {
+			return false;
+		}
+		return isThisJob || requestId == null;
 	}
 }
 
