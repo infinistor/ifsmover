@@ -21,6 +21,7 @@ import com.google.common.base.CharMatcher;
 
 import ifs_mover.db.MariaDB;
 import ifs_mover.db.MoverDB;
+import ifs_mover.db.PostgresDB;
 import ifs_mover.db.SqliteDB;
 
 import org.slf4j.Logger;
@@ -700,6 +701,8 @@ public class Utils {
 		if (moverDB == null) {
 			if (MoverConfig.getInstance().getDBRepository().equalsIgnoreCase(MoverConfig.MARIADB)) {
 				moverDB = MariaDB.getInstance();
+			} else if (MoverConfig.getInstance().getDBRepository().equalsIgnoreCase(MoverConfig.POSTGRESQL)) {
+				moverDB = PostgresDB.getInstance();
 			} else if (MoverConfig.getInstance().getDBRepository().equalsIgnoreCase(MoverConfig.SQLITEDB)) {
 				moverDB = SqliteDB.getInstance();
 			} else {

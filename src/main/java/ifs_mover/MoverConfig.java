@@ -43,6 +43,7 @@ public class MoverConfig {
     private static final String DB_PASSWORD = "db_password";
     private static final String DB_POOL_SIZE = "db_pool_size";
     public static final String MARIADB = "mariadb";
+    public static final String POSTGRESQL = "postgresql";
     public static final String SQLITEDB = "sqlite";
     public static final String REPLACE_CHARS = "replace_chars";
     public static final String SET_TARGET_PATH_TO_LOWERCASE = "set_targfet_path_to_lowercase";
@@ -75,6 +76,11 @@ public class MoverConfig {
         }
     }
 
+    // 접속 정보(db_host 등)가 필요한 DB 인지. sqlite 는 파일이라 필요 없다.
+    private static boolean isServerDb(String dbRepository) {
+        return dbRepository.equalsIgnoreCase(MARIADB) || dbRepository.equalsIgnoreCase(POSTGRESQL);
+    }
+
     public void configure() {
         dbRepository = properties.getProperty(DB_REPOSITORY);
 
@@ -84,7 +90,7 @@ public class MoverConfig {
                 throw new IllegalArgumentException(LOG_CONFIG_MUST_CONTAIN + DB_HOST);
             }
         } else {
-            if (dbRepository.equalsIgnoreCase(MARIADB)) {
+            if (isServerDb(dbRepository)) {
                 if (dbHost == null) {
                     throw new IllegalArgumentException(LOG_CONFIG_MUST_CONTAIN + DB_HOST);
                 }
@@ -97,7 +103,7 @@ public class MoverConfig {
                 throw new IllegalArgumentException(LOG_CONFIG_MUST_CONTAIN + DB_NAME);
             }
         } else {
-            if (dbRepository.equalsIgnoreCase(MARIADB)) {
+            if (isServerDb(dbRepository)) {
                 if (database == null) {
                     throw new IllegalArgumentException(LOG_CONFIG_MUST_CONTAIN + DB_NAME);
                 }
@@ -110,7 +116,7 @@ public class MoverConfig {
                 throw new IllegalArgumentException(LOG_CONFIG_MUST_CONTAIN + DB_PORT);
             }
         } else {
-            if (dbRepository.equalsIgnoreCase(MARIADB)) {
+            if (isServerDb(dbRepository)) {
                 if (dbPort == null) {
                     throw new IllegalArgumentException(LOG_CONFIG_MUST_CONTAIN + DB_PORT);
                 }
@@ -123,7 +129,7 @@ public class MoverConfig {
                 throw new IllegalArgumentException(LOG_CONFIG_MUST_CONTAIN + DB_USER);
             }
         } else {
-            if (dbRepository.equalsIgnoreCase(MARIADB)) {
+            if (isServerDb(dbRepository)) {
                 if (dbUser == null) {
                     throw new IllegalArgumentException(LOG_CONFIG_MUST_CONTAIN + DB_USER);
                 }
@@ -136,7 +142,7 @@ public class MoverConfig {
                 throw new IllegalArgumentException(LOG_CONFIG_MUST_CONTAIN + DB_PASSWORD);
             }
         } else {
-            if (dbRepository.equalsIgnoreCase(MARIADB)) {
+            if (isServerDb(dbRepository)) {
                 if (dbPass == null) {
                     throw new IllegalArgumentException(LOG_CONFIG_MUST_CONTAIN + DB_PASSWORD);
                 }
@@ -152,7 +158,7 @@ public class MoverConfig {
                 this.dbPoolSize = Integer.parseInt(dbPoolSize);
             }
         } else {
-            if (dbRepository.equalsIgnoreCase(MARIADB)) {
+            if (isServerDb(dbRepository)) {
                 if (dbPoolSize == null) {
                     throw new IllegalArgumentException(LOG_CONFIG_MUST_CONTAIN + DB_POOL_SIZE);
                 } else {
