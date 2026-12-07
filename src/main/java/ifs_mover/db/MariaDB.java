@@ -2216,59 +2216,45 @@ public class MariaDB implements MoverDB {
 	@Override
 	public boolean updateJobResult(String jobId, boolean result, String path, String versionId, long size,
 			boolean isRerun) {
-		List<Object> params = new ArrayList<Object>();
-		params.add(size);
-		params.add(jobId);
-		String query1 = null;
-		String sql = null;
-		if (result) {
-			query1 = SQL_UPDATE_JOB_MOVED;
-			sql = UPDATE_JOB_ID + jobId;
-			if (isRerun) {
-				if (versionId != null && !versionId.isEmpty()) {
-					sql += "_RERUN_OBJECTS SET object_state = 3" + " WHERE path ='" + path + "' and version_id = '" + versionId + "'";
-				} else {
-					sql += "_RERUN_OBJECTS SET object_state = 3" + " WHERE path ='" + path + "' and version_id is null";
-				}
-			} else {
-				if (versionId != null && !versionId.isEmpty()) {
-					sql += "_OBJECTS SET object_state = 3" + " WHERE path ='" + path + "' and version_id = '" + versionId + "'";
-				} else {
-					sql += "_OBJECTS SET object_state = 3" + " WHERE path ='" + path + "' and version_id is null";
-				}
-			}
-		} else {
-			query1 = SQL_UPDATE_JOB_FAILED_OBJECTS;
-			sql = UPDATE_JOB_ID + jobId;
-			if (isRerun) {
-				if (versionId != null && !versionId.isEmpty()) {
-					sql += "_RERUN_OBJECTS SET object_state = 4" + " WHERE path ='" + path + "' and version_id = '" + versionId + "'";
-				} else {
-					sql += "_RERUN_OBJECTS SET object_state = 4" + " WHERE path ='" + path + "' and version_id is null";
-				}
-			} else {
-				if (versionId != null && !versionId.isEmpty()) {
-					sql += "_OBJECTS SET object_state = 4" + " WHERE path ='" + path + "' and version_id = '" + versionId + "'";
-				} else {
-					sql += "_OBJECTS SET object_state = 4" + " WHERE path ='" + path + "' and version_id is null";
-				}
+		// path·version_id 는 바인딩한다. 예전에는 SQL 에 이어 붙여서 key 에 ' 가 있으면 문법 오류가 났다.
+		// job 카운터와 객체 상태는 한 트랜잭션으로 바꾼다. 예전에는 카운터만 반영된 채 false 를 돌려주고,
+		// Utils 가 다시 시도할 때마다 카운터가 더해졌다(옮긴 개수가 실제보다 커짐).
+		for (int i = 0; i < jobId.length(); i++) {
+			if (!Character.isDigit(jobId.charAt(i))) {
+				logger.error("updateJobResult : job_id is not a number : {}", jobId);
+				return false;
 			}
 		}
 
-		try (Connection conn = ds.getConnection();
-			 PreparedStatement pstmt = conn.prepareStatement(query1);
-			 PreparedStatement pstmt2 = conn.prepareStatement(sql);
-			) {
-            int index = 1;
-			pstmt.setObject(index++, size);
-			pstmt.setObject(index++, jobId);
-			pstmt.execute();
-			pstmt2.execute();
-			return true;
+		String counterSql = result ? SQL_UPDATE_JOB_MOVED : SQL_UPDATE_JOB_FAILED_OBJECTS;
+		boolean hasVersion = versionId != null && !versionId.isEmpty();
+		String objectSql = UPDATE_JOB_ID + jobId + (isRerun ? UNDER_RERUN_OBJECTS : UNDER_OBJECTS)
+				+ " SET object_state = ?" + (hasVersion ? SQL_WHERE_PATH_WITH_VERSIONID : SQL_WHERE_PATH_WITH_VERSIONID_IS_NULL);
+
+		try (Connection conn = ds.getConnection()) {
+			conn.setAutoCommit(false);
+			try (PreparedStatement counter = conn.prepareStatement(counterSql);
+				 PreparedStatement object = conn.prepareStatement(objectSql)) {
+				counter.setLong(1, size);
+				counter.setString(2, jobId);
+				counter.executeUpdate();
+
+				object.setInt(1, result ? 3 : 4);
+				object.setString(2, path);
+				if (hasVersion) {
+					object.setString(3, versionId);
+				}
+				object.executeUpdate();
+				conn.commit();
+				return true;
+			} catch (SQLException e) {
+				conn.rollback();
+				throw e;
+			} finally {
+				conn.setAutoCommit(true);
+			}
 		} catch (SQLException e) {
-			logger.error(e.getMessage());
-		} catch (Exception e) {
-			logger.error(e.getMessage());
+			logger.error("updateJobResult failed : {}", e.getMessage());
 		}
 
 		return false;
