@@ -241,7 +241,6 @@ public abstract class Dialect {
 		// 접속·로그인 단계에 상한을 둔다. 질의 응답 대기(socketTimeout)는 두지 않는다(MariaDB 와 같은 이유).
 		private static final int CONNECT_TIMEOUT_SEC = 10;
 		private static final int LOGIN_TIMEOUT_SEC = 10;
-		private static final String INVALID_CATALOG_NAME = "3D000";
 		private static final String MAINTENANCE_DB = "postgres";
 
 		@Override
@@ -268,7 +267,10 @@ public abstract class Dialect {
 			return config;
 		}
 
-		// MariaDB 의 createDatabaseIfNotExist 와 같은 동작. 권한(CREATEDB)이 없으면 에러로 끝난다.
+		// MariaDB 의 createDatabaseIfNotExist 와 같은 동작. 관리용 DB(postgres)에 붙어 pg_database 로 확인하고 없으면 만든다.
+		// 대상 DB 에 접속해 보고 "DB 없음"(3D000)을 기다리는 방식은 pgbouncer 를 거치면 맞지 않는다. pgbouncer 는 실패를
+		// 잠깐 기억했다가(server_login_retry) 자기 오류로 돌려주기 때문이다.
+		// 관리용 DB 에 붙지 못하면(권한 등) 확인을 건너뛴다. DB 가 없으면 이어지는 접속에서 실패한다.
 		private static void createDatabaseIfMissing(String host, String port, String dbName, String user, String password) throws SQLException {
 			try {
 				// 한 jar 로 묶을 때 드라이버 등록 파일(META-INF/services)이 다른 드라이버 것과 겹칠 수 있어 직접 올린다.
@@ -276,22 +278,20 @@ public abstract class Dialect {
 			} catch (ClassNotFoundException e) {
 				throw new SQLException("postgresql driver not found", e);
 			}
-			Properties props = new Properties();
-			props.setProperty("user", user);
-			props.setProperty("password", password);
-			try (Connection conn = DriverManager.getConnection(url(host, port, dbName), props)) {
-				return;
-			} catch (SQLException e) {
-				if (!INVALID_CATALOG_NAME.equals(e.getSQLState())) {
-					throw e;
-				}
-			}
 			if (dbName.indexOf('"') >= 0) {
 				throw new SQLException("invalid database name : " + dbName);
 			}
-			logger.info("database {} does not exist, creating it", dbName);
+			Properties props = new Properties();
+			props.setProperty("user", user);
+			props.setProperty("password", password);
 			try (Connection conn = DriverManager.getConnection(url(host, port, MAINTENANCE_DB), props)) {
+				if (count(conn, "SELECT COUNT(*) FROM pg_database WHERE datname = ?", dbName) > 0) {
+					return;
+				}
+				logger.info("database {} does not exist, creating it", dbName);
 				execute(conn, "CREATE DATABASE \"" + dbName + "\"");
+			} catch (SQLException e) {
+				logger.warn("cannot check database {} through {} : {}", dbName, MAINTENANCE_DB, e.getMessage());
 			}
 		}
 

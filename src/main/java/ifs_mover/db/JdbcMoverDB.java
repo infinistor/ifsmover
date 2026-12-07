@@ -41,6 +41,7 @@ public class JdbcMoverDB implements MoverDB {
 	private static final Logger logger = LoggerFactory.getLogger(JdbcMoverDB.class);
 
 	private static final int JOB_STATE_ERROR = 10;
+	private static final long INIT_CONNECT_TIMEOUT_MS = 30000;
 	// 예전 MariaDB JOB 테이블의 error_desc 는 VARCHAR(512)다.
 	private static final int ERROR_DESC_MAX = 500;
 	private static final String IFS_FILE = "file";
@@ -198,6 +199,8 @@ public class JdbcMoverDB implements MoverDB {
 		try {
 			HikariConfig config = dialect.poolConfig(dbUrl, dbPort, dbName, userName, passwd, poolSize);
 			config.setPoolName("ifsmover");
+			// 시작할 때 첫 접속이 실패해도 30초까지 다시 해 본다(DB 재시작, pgbouncer 가 실패를 잠깐 기억하는 동안 등).
+			config.setInitializationFailTimeout(INIT_CONNECT_TIMEOUT_MS);
 			ds = new HikariDataSource(config);
 		} catch (SQLException | RuntimeException e) {
 			throw new MoverDbException("connect to " + dialect.name(), e);
