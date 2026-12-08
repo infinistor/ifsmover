@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <configuration scan="true" scanPeriod="30 seconds">
-    <property name="LOG_PATH" value="/var/log/infinistor/mover"/>   
+    <!-- 로그 위치. ifs_mover 로 띄우면 설치 디렉터리의 log/ (-Difsmover.log.dir), 아니면 /var/log/infinistor/mover -->
+    <property name="LOG_PATH" value="${ifsmover.log.dir:-/var/log/infinistor/mover}"/>
     <appender name="JOB-TRACE" class="ch.qos.logback.classic.sift.SiftingAppender">
         <discriminator class="ch.qos.logback.classic.sift.MDCBasedDiscriminator">
             <key>logFileName</key>

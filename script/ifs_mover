@@ -1,62 +1,126 @@
-#!/usr/bin/python
+#!/bin/sh
 # -*- coding: utf-8 -*-
+''':'
+# Linux 에서 ./ifs_mover 로 실행하면 이 부분을 sh 가 읽고, 있는 python 으로 이 파일을 다시 실행한다
+# (python 명령이 없고 python3 만 있는 배포판도 있다). python 은 이 부분을 문자열로 보고 넘어간다.
+for p in python3 python python2; do
+    command -v "$p" >/dev/null 2>&1 && exec "$p" "$0" "$@"
+done
+echo "ifs_mover : python not found" >&2
+exit 1
+':'''
 '''
-ifs_mover
+ifs_mover : ifs-mover.jar 실행 스크립트 (python 2·3, Linux·Windows)
+
+이 스크립트가 있는 디렉터리(설치 디렉터리)를 기준으로 아래를 쓴다. 어느 디렉터리에서 실행해도 된다.
+  lib/ifs-mover.jar      실행 파일
+  etc/ifs-mover.conf     DB 설정
+  etc/ifs-mover.xml      로그 설정
+  log/                   로그 (ifs_mover.<jobid>.log, 뒤에서 도는 job 의 콘솔 출력은 console.log)
+java 는 설치 디렉터리에서 돈다. .jobId 파일과 sqlite DB(ifs-mover.db)가 여기에 생긴다(ifsmoverRest 의 ifsmover-path).
+
+예전 배치도 그대로 쓸 수 있다.
+  lib/ifs-mover.jar 가 없으면 설치 디렉터리의 ifs-mover.jar
+  etc/ifs-mover.conf 가 없으면 /usr/local/pspace/etc/mover/ifs-mover.conf (jar 의 기본값)
+  etc/ifs-mover.xml 이 없으면 /usr/local/pspace/etc/mover/ifs-mover.xml
+
+-t= 또는 -rerun= 에 -source=·-target= 가 있고 -check 가 아니면 job 을 뒤에서 돌리고 바로 끝난다(Windows 는 앞에서).
+나머지(-check, -status, -jobstop, -jobremove, --version, 인자 없음)는 앞에서 돌린다.
+JVM 옵션은 JAVA_OPTS 로 준다. 예) JAVA_OPTS="-Xmx1g" ./ifs_mover -t=s3 -source=source.conf -target=target.conf
 '''
-import sys
 import os
-import argparse
+import subprocess
+import sys
+
+BASE = os.path.dirname(os.path.realpath(os.path.abspath(__file__)))
+OLD_ETC = "/usr/local/pspace/etc/mover"
+
+# 값이 파일 경로인 옵션. 상대 경로는 실행한 디렉터리 기준이므로, java 를 설치 디렉터리에서 돌리기 전에 절대 경로로 바꾼다.
+PATH_OPTIONS = ("-source=", "-target=", "-f=")
+
+
+def first_existing(*paths):
+    for path in paths:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def absolute_paths(args):
+    # 설치 디렉터리에서 실행했으면(ifsmoverRest 가 이렇게 부른다) 그대로 둔다. ifs-mover 는 -source= 의 값이
+    # source-<request_id> 이면 request_id 를 JOB 에 적고, ifsmoverRest 는 그것으로 job 을 찾는다.
+    if os.path.realpath(os.getcwd()) == BASE:
+        return list(args)
+    result = []
+    for arg in args:
+        for opt in PATH_OPTIONS:
+            if arg.startswith(opt) and len(arg) > len(opt):
+                arg = opt + os.path.abspath(arg[len(opt):])
+                break
+        result.append(arg)
+    return result
+
+
+def is_background_job(args):
+    names = set(arg.split("=", 1)[0] for arg in args)
+    return ("-source" in names and "-target" in names and "-check" not in names
+            and ("-t" in names or "-rerun" in names))
+
+
+def ensure_log_dir():
+    log_dir = os.path.join(BASE, "log")
+    if not os.path.isdir(log_dir):
+        os.makedirs(log_dir)
+    return log_dir
+
+
+def java_command(args):
+    jar = first_existing(os.path.join(BASE, "lib", "ifs-mover.jar"), os.path.join(BASE, "ifs-mover.jar"))
+    if jar is None:
+        sys.stderr.write("ifs_mover : not found " + os.path.join(BASE, "lib", "ifs-mover.jar") + "\n")
+        sys.exit(1)
+
+    cmd = ["java"] + os.environ.get("JAVA_OPTS", "").split()
+
+    conf = os.path.join(BASE, "etc", "ifs-mover.conf")
+    if os.path.isfile(conf):
+        cmd.append("-Dconfigure=" + conf)
+
+    log_xml = os.path.join(BASE, "etc", "ifs-mover.xml")
+    if os.path.isfile(log_xml):
+        # ifs-mover.xml 이 로그 디렉터리로 쓴다(xml 에 값을 적었으면 그 값이 우선).
+        cmd.append("-Dlogback.configurationFile=" + log_xml)
+        cmd.append("-Difsmover.log.dir=" + ensure_log_dir())
+    else:
+        old_xml = first_existing(os.path.join(OLD_ETC, "ifs-mover.xml"))
+        if old_xml is not None:
+            cmd.append("-Dlogback.configurationFile=" + old_xml)
+
+    return cmd + ["-jar", jar] + args
+
+
+def run_background(cmd):
+    devnull = open(os.devnull, "rb")
+    out = open(os.path.join(ensure_log_dir(), "console.log"), "ab")
+    # nohup 처럼: 새 세션으로 떼어 내서 터미널·ifsmoverRest 가 끝나도 job 은 계속 돈다.
+    subprocess.Popen(cmd, stdin=devnull, stdout=out, stderr=subprocess.STDOUT, preexec_fn=os.setsid)
+
+
+def main():
+    args = absolute_paths(sys.argv[1:])
+    cmd = java_command(args)
+    os.chdir(BASE)
+
+    if sys.platform == "win32":
+        sys.exit(subprocess.call(cmd))
+
+    if is_background_job(args):
+        run_background(cmd)
+        sys.exit(0)
+
+    sys.stdout.flush()
+    os.execvp(cmd[0], cmd)
+
 
 if __name__ == "__main__":
-    if len(sys.argv) <= 1:
-        os.system("java -jar ./lib/ifs-mover.jar")
-        exit()
-
-    isT = False
-    isSource = False
-    isTarget = False
-    isRerun = False
-    isCheck = False
-    isStatus = False
-
-
-    if len(sys.argv) == 2:
-        os.system("java -jar -Dlogback.configurationFile=/usr/local/pspace/etc/mover/ifs-mover.xml ./ifs-mover.jar " + sys.argv[1])
-        exit()
-
-    ifs_args = ""
-    for i in range(1, len(sys.argv)):
-        ifs_args += sys.argv[i] + " "
-
-    if "-t" in ifs_args:
-        isT = True
-    if "-source" in ifs_args:
-        isSource = True
-    if "-target" in ifs_args:
-        isTarget = True
-    if "-rerun" in ifs_args:
-        isRerun = True
-    if "-check" in ifs_args:
-        isCheck = True
-
-    if isT and isSource and isTarget:
-        if isCheck:
-            os.system("java -jar -Dlogback.configurationFile=/usr/local/pspace/etc/mover/ifs-mover.xml ./ifs-mover.jar " + ifs_args)
-            exit()
-        else :
-            if (sys.platform == "win32"):
-                os.system("java -jar -Dlogback.configurationFile=./etc/ifs-mover.xml ./lib/ifs-mover.jar " + ifs_args)
-            else:
-                os.system("nohup java -jar -Dlogback.configurationFile=/usr/local/pspace/etc/mover/ifs-mover.xml ./ifs-mover.jar " + ifs_args + " >/dev/null 2>&1 &")
-            exit()
-        
-    if isRerun and isSource and isTarget:
-        if (sys.platform == "win32"):
-            os.system("java -jar -Dlogback.configurationFile=./etc/ifs-mover.xml ./lib/ifs-mover.jar " + ifs_args)
-        else :
-            os.system("nohup java -jar -Dlogback.configurationFile=/usr/local/pspace/etc/mover/ifs-mover.xml ./ifs-mover.jar " + ifs_args + " >/dev/null 2>&1 &")
-        exit()
-    else :
-        os.system("java -jar -Dlogback.configurationFile=/usr/local/pspace/etc/mover/ifs-mover.xml ./ifs-mover.jar" + " " + ifs_args)
-        exit()
-
+    main()

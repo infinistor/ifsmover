@@ -1,0 +1,3 @@
+# Linux 에서 실행하는 스크립트는 Windows 에서 받아도 LF 로 둔다(CRLF 면 /bin/sh^M 오류가 난다).
+*.sh text eol=lf
+script/ifs_mover text eol=lf
