@@ -16,7 +16,8 @@ ifs_mover : ifs-mover.jar 실행 스크립트 (python 2·3, Linux·Windows)
   lib/ifs-mover.jar      실행 파일
   etc/ifs-mover.conf     DB 설정
   etc/ifs-mover.xml      로그 설정
-  log/                   로그 (ifs_mover.<jobid>.log, 뒤에서 도는 job 의 콘솔 출력은 console.log)
+  log/                   로그 (ifs_mover.<jobid>.log, 뒤에서 도는 job 의 콘솔 출력은 console.log.
+                         console.log 가 10MB 를 넘으면 console.log.1 로 넘기고 새로 쓴다)
 java 는 설치 디렉터리에서 돈다. .jobId 파일과 sqlite DB(ifs-mover.db)가 여기에 생긴다(ifsmoverRest 의 ifsmover-path).
 
 예전 배치도 그대로 쓸 수 있다.
@@ -26,11 +27,17 @@ java 는 설치 디렉터리에서 돈다. .jobId 파일과 sqlite DB(ifs-mover.
 
 -t= 또는 -rerun= 에 -source=·-target= 가 있고 -check 가 아니면 job 을 뒤에서 돌리고 바로 끝난다(Windows 는 앞에서).
 나머지(-check, -status, -jobstop, -jobremove, --version, 인자 없음)는 앞에서 돌린다.
+job 로그(ifs_mover.<jobid>.log 와 잘라 둔 조각) 정리. 로그 디렉터리는 쓰는 로그 설정 xml 의 LOG_PATH 다.
+  job 을 뒤에서 띄울 때 30일 동안 바뀌지 않은 job 로그를 지운다(다시 돌리는 job 의 로그는 남긴다).
+  -jobremove 가 성공하면 그 job 의 로그를 지운다.
 JVM 옵션은 JAVA_OPTS 로 준다. 예) JAVA_OPTS="-Xmx1g" ./ifs_mover -t=s3 -source=source.conf -target=target.conf
 '''
+import io
 import os
+import re
 import subprocess
 import sys
+import time
 
 BASE = os.path.dirname(os.path.realpath(os.path.abspath(__file__)))
 OLD_ETC = "/usr/local/pspace/etc/mover"
@@ -74,7 +81,43 @@ def ensure_log_dir():
     return log_dir
 
 
-def java_command(args):
+def xml_log_dir(xml, log_dir_property):
+    # 로그 설정 xml 의 LOG_PATH 를 읽는다. 값이 ${ifsmover.log.dir:-기본값} 이면 넘기는 값(없으면 기본값)을 쓴다.
+    # 알아낼 수 없으면 None (로그 정리를 하지 않는다).
+    try:
+        f = io.open(xml, encoding="utf-8", errors="replace")
+        try:
+            text = f.read()
+        finally:
+            f.close()
+    except (IOError, OSError):
+        return None
+    m = re.search(r'<property\s+name="LOG_PATH"\s+value="([^"]*)"', text)
+    if m is None:
+        return None
+    value = m.group(1).strip()
+    m = re.match(r'^\$\{ifsmover\.log\.dir(?::-(.*))?\}$', value)
+    if m is not None:
+        return log_dir_property or m.group(1)
+    if "${" in value:
+        return None
+    return value or None
+
+
+def log_config():
+    # (쓸 로그 설정 xml, 그 xml 이 로그를 남기는 디렉터리, ifsmover.log.dir 로 넘길 값)
+    log_xml = os.path.join(BASE, "etc", "ifs-mover.xml")
+    if os.path.isfile(log_xml):
+        # ifs-mover.xml 이 로그 디렉터리로 쓴다(xml 에 값을 적었으면 그 값이 우선).
+        log_dir = os.path.join(BASE, "log")
+        return log_xml, xml_log_dir(log_xml, log_dir), log_dir
+    old_xml = first_existing(os.path.join(OLD_ETC, "ifs-mover.xml"))
+    if old_xml is not None:
+        return old_xml, xml_log_dir(old_xml, None), None
+    return None, None, None
+
+
+def java_command(args, log_xml, log_dir_property):
     jar = first_existing(os.path.join(BASE, "lib", "ifs-mover.jar"), os.path.join(BASE, "ifs-mover.jar"))
     if jar is None:
         sys.stderr.write("ifs_mover : not found " + os.path.join(BASE, "lib", "ifs-mover.jar") + "\n")
@@ -86,35 +129,98 @@ def java_command(args):
     if os.path.isfile(conf):
         cmd.append("-Dconfigure=" + conf)
 
-    log_xml = os.path.join(BASE, "etc", "ifs-mover.xml")
-    if os.path.isfile(log_xml):
-        # ifs-mover.xml 이 로그 디렉터리로 쓴다(xml 에 값을 적었으면 그 값이 우선).
+    if log_xml is not None:
         cmd.append("-Dlogback.configurationFile=" + log_xml)
-        cmd.append("-Difsmover.log.dir=" + ensure_log_dir())
-    else:
-        old_xml = first_existing(os.path.join(OLD_ETC, "ifs-mover.xml"))
-        if old_xml is not None:
-            cmd.append("-Dlogback.configurationFile=" + old_xml)
+    if log_dir_property is not None:
+        ensure_log_dir()
+        cmd.append("-Difsmover.log.dir=" + log_dir_property)
 
     return cmd + ["-jar", jar] + args
 
 
+# job 로그(ifs_mover.<jobid>.log 와 잘라 둔 조각)는 job 마다 생기고 저절로 지워지지 않는다.
+# job 을 뒤에서 띄울 때마다 이 날수 동안 바뀌지 않은 job 로그를 지운다.
+JOB_LOG_KEEP_DAYS = 30
+JOB_LOG_NAME = re.compile(r'^ifs_mover\.(\d+)\.log($|\.)')
+
+
+def option_value(args, name):
+    for arg in args:
+        if arg.startswith(name + "="):
+            return arg[len(name) + 1:]
+    return None
+
+
+def remove_old_job_logs(log_dir, keep_job_id):
+    if log_dir is None or not os.path.isdir(log_dir):
+        return
+    limit = time.time() - JOB_LOG_KEEP_DAYS * 24 * 60 * 60
+    for name in os.listdir(log_dir):
+        m = JOB_LOG_NAME.match(name)
+        if m is None or m.group(1) == keep_job_id:
+            continue
+        path = os.path.join(log_dir, name)
+        try:
+            if os.path.isfile(path) and os.path.getmtime(path) < limit:
+                os.remove(path)
+        except OSError:
+            pass
+
+
+def remove_job_logs(log_dir, job_id):
+    # -jobremove 로 지운 job 의 로그를 지운다.
+    if log_dir is None or not os.path.isdir(log_dir) or not job_id.isdigit():
+        return
+    for name in os.listdir(log_dir):
+        m = JOB_LOG_NAME.match(name)
+        if m is not None and m.group(1) == job_id:
+            try:
+                os.remove(os.path.join(log_dir, name))
+            except OSError:
+                pass
+
+
+# console.log 가 이 크기를 넘으면 job 을 띄우기 전에 console.log.1 로 넘긴다(앞의 console.log.1 은 지워진다).
+# 그래서 두 파일을 합쳐도 이 크기의 두 배 남짓을 넘지 않는다.
+CONSOLE_LOG_MAX = 10 * 1024 * 1024
+
+
+def open_console_log():
+    path = os.path.join(ensure_log_dir(), "console.log")
+    try:
+        if os.path.getsize(path) > CONSOLE_LOG_MAX:
+            # 아직 도는 job 은 열어 둔 파일(이제 console.log.1)에 계속 쓴다.
+            os.rename(path, path + ".1")
+    except OSError:
+        pass
+    return open(path, "ab")
+
+
 def run_background(cmd):
     devnull = open(os.devnull, "rb")
-    out = open(os.path.join(ensure_log_dir(), "console.log"), "ab")
+    out = open_console_log()
     # nohup 처럼: 새 세션으로 떼어 내서 터미널·ifsmoverRest 가 끝나도 job 은 계속 돈다.
     subprocess.Popen(cmd, stdin=devnull, stdout=out, stderr=subprocess.STDOUT, preexec_fn=os.setsid)
 
 
 def main():
     args = absolute_paths(sys.argv[1:])
-    cmd = java_command(args)
+    log_xml, log_dir, log_dir_property = log_config()
+    cmd = java_command(args, log_xml, log_dir_property)
     os.chdir(BASE)
+
+    remove_id = option_value(args, "-jobremove")
+    if remove_id is not None:
+        rc = subprocess.call(cmd)
+        if rc == 0:
+            remove_job_logs(log_dir, remove_id)
+        sys.exit(rc)
 
     if sys.platform == "win32":
         sys.exit(subprocess.call(cmd))
 
     if is_background_job(args):
+        remove_old_job_logs(log_dir, option_value(args, "-rerun"))
         run_background(cmd)
         sys.exit(0)
 

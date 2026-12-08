@@ -14,6 +14,9 @@
 		            <fileNamePattern>${LOG_PATH}/${logFileName}.%d{yyyy-MM-dd}.%i.log.gz</fileNamePattern>
 		            <maxHistory>7</maxHistory>
 		            <maxFileSize>100MB</maxFileSize>
+		            <!-- job 하나(로그 파일 하나)의 잘라 둔 조각을 합친 크기. 넘으면 오래된 조각부터 지운다.
+		                 객체마다 한 줄씩 남기므로 객체가 아주 많은 job 은 7일 안에도 끝없이 커질 수 있다. -->
+		            <totalSizeCap>5GB</totalSizeCap>
 		        </rollingPolicy>
 		        <encoder>
 		            <pattern>%-5level %d{yyyy-MM-dd HH:mm:ss.SSS} : %msg%n</pattern>

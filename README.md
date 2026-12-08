@@ -566,8 +566,13 @@ ifs-mover 0.4.0 (commit d17fb56, built 2026-12-07T19:30:00+09:00)
 * 위치
   * ifs_mover 설치 디렉터리/log/ifs_mover.`jobid`.log
   * etc/ifs-mover.xml 없이 /usr/local/pspace/etc/mover/ifs-mover.xml 을 쓰는 예전 배치는 /var/log/infinistor/mover/ifs_mover.`jobid`.log
-* 로그 파일 최대 크기 : 100MB
-* 로그 파일 최대 유지기간 : 7일
+* 로그 파일 최대 크기 : 100MB (넘으면 잘라서 ifs_mover.`jobid`.log.`날짜`.`번호`.log.gz 로 둡니다)
+* 잘라 둔 조각 유지기간 : 7일
+* 잘라 둔 조각 전체 크기 : job 하나당 5GB (ifs-mover.xml 의 totalSizeCap. 넘으면 오래된 조각부터 지웁니다. 객체마다 한 줄씩 남기므로 객체가 아주 많은 job 을 위한 제한입니다)
+* 끝난 job 의 로그 정리 (ifs_mover 스크립트가 합니다. 로그 위치는 쓰는 ifs-mover.xml 의 LOG_PATH)
+  * 이관 job 을 띄울 때마다 30일 동안 바뀌지 않은 ifs_mover.`jobid`.log 와 그 조각을 지웁니다(다시 돌리는 job 의 로그는 남깁니다).
+  * -jobremove (ifsmoverRest 의 Remove 도 이것을 부릅니다)가 성공하면 그 job 의 로그를 지웁니다.
+  * 예전 배치에서 /usr/local/pspace/etc/mover/ifs-mover.xml 을 쓰면 그 파일에도 totalSizeCap 을 넣어야 합니다.
 
 ## Dependencies
 
@@ -652,7 +657,7 @@ ifs-mover 0.4.0 (commit d17fb56, built 2026-12-07T19:30:00+09:00)
   * 예: `/usr/local/pspace/bin/ifsmover/ifs_mover -status`
 * -source=, -target=, -f= 의 상대 경로는 ifs_mover를 실행한 디렉터리 기준입니다.
 * java는 설치 디렉터리에서 돕니다. sqlite DB 파일(ifs-mover.db)도 설치 디렉터리에 생깁니다. ifsmoverRest.conf 의 ifsmover-path 는 이 설치 디렉터리입니다.
-* 로그는 설치 디렉터리의 log/ 에 남습니다(ifs_mover.`jobid`.log). 이관 job은 뒤에서 돌고, 그 콘솔 출력은 log/console.log 에 남습니다.
+* 로그는 설치 디렉터리의 log/ 에 남습니다(ifs_mover.`jobid`.log). 이관 job은 뒤에서 돌고, 그 콘솔 출력은 log/console.log 에 남습니다. console.log 가 10MB 를 넘으면 다음 job 을 띄울 때 console.log.1 로 넘기고 새로 씁니다(앞의 console.log.1 은 지워집니다).
 * JVM 옵션은 `JAVA_OPTS` 로 줍니다. 예: `JAVA_OPTS="-Xmx1g" ./ifs_mover -t=s3 -source=source.conf -target=target.conf`
 * python 2·3 모두 됩니다. Linux에서 `./ifs_mover` 로 실행하면 python3, python, python2 중 있는 것을 씁니다.
 * 예전 배치도 그대로 동작합니다. lib/ifs-mover.jar가 없으면 설치 디렉터리의 ifs-mover.jar를, etc/ifs-mover.conf·etc/ifs-mover.xml이 없으면 /usr/local/pspace/etc/mover/ 의 것을 씁니다.
