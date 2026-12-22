@@ -184,7 +184,8 @@ public abstract class Dialect {
 			}
 		}
 
-		// 예전 버전과 같은 정의다(path 는 바이트 비교인 VARBINARY). 인덱스 이름은 테이블마다 따로라 겹치지 않는다.
+		// mtime 만 예전(VARCHAR(26))보다 길다. 파일의 수정 시각은 나노초까지 적으면 30자라, 26자로는 file 이관이 실패했다.
+		// 나머지는 예전 버전과 같은 정의다(path 는 바이트 비교인 VARBINARY). 인덱스 이름은 테이블마다 따로라 겹치지 않는다.
 		@Override
 		public void createObjectTable(Connection conn, String table) throws SQLException {
 			execute(conn, "CREATE TABLE IF NOT EXISTS " + table + " ("
@@ -194,7 +195,7 @@ public abstract class Dialect {
 					+ "`object_state` INT NOT NULL DEFAULT 0,"
 					+ "`isfile` BOOLEAN DEFAULT true,"
 					+ "`skip_check` BOOLEAN DEFAULT false,"
-					+ "`mtime` VARCHAR(26) NOT NULL,"
+					+ "`mtime` VARCHAR(64) NOT NULL,"
 					+ "`version_id` VARCHAR(64),"
 					+ "`etag` VARCHAR(64),"
 					+ "`multipart_info` TEXT DEFAULT NULL,"
