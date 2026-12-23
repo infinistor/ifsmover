@@ -617,16 +617,17 @@ public class Main {
 		}
 	}
 
-	// ifsmoverRest 가 넘긴 source 설정 파일이면 그 이름의 uuid 를 요청 키(JOB.request_id)로 쓴다.
-	// - <job-path>/<uuid>/source-<uuid> : 디렉터리 이름도 uuid 여야 한다. CLI 로 준 source-xxx 파일과 헷갈리지 않기 위해서다.
-	// - source-<uuid>                   : 설치 디렉터리에 만드는 ifsmoverRest. 경로 없이 이름만 온다.
+	// ifsmoverRest 가 넘긴 source 설정 파일이면 그 uuid 를 요청 키(JOB.request_id)로 쓴다.
+	// - <job-path>/<uuid>/source : 디렉터리 이름이 uuid 다.
+	// - source-<uuid>            : 설치 디렉터리에 만드는 ifsmoverRest. 경로 없이 이름만 온다.
 	// 둘 다 아니면 null 이다.
 	private static String requestIdFromSourceConf(String path) {
 		if (path == null) {
 			return null;
 		}
-		if (Utils.jobDirName(path) != null) {
-			path = Paths.get(path).getFileName().toString();
+		String jobDirName = Utils.jobDirName(path);
+		if (jobDirName != null) {
+			return jobDirName;
 		}
 		if (!path.startsWith(REST_SOURCE_CONF_PREFIX)) {
 			return null;
@@ -663,7 +664,7 @@ public class Main {
 	// DB 에 남은 pid 를 죽이기 전에 그 프로세스가 정말 이 job 을 돌리는 ifs_mover 인지 /proc 에서 확인한다.
 	// pid 는 OS 가 다시 쓰므로, 끝났거나 죽은 job 의 pid 가 지금은 상관없는 프로세스일 수 있다.
 	// - ifs-mover.jar 로 돈 java 가 아니면 죽이지 않는다.
-	// - rerun 이면 "-rerun=<jobId>", ifsmoverRest 가 띄운 move 면 source-<request_id> 설정 파일을 준 -source= 인자가 있어야 한다.
+	// - rerun 이면 "-rerun=<jobId>", ifsmoverRest 가 띄운 move 면 그 request_id 의 설정 파일을 준 -source= 인자가 있어야 한다.
 	// - CLI 로 띄운 move 는 request_id 가 없어 ifs-mover.jar 인지까지만 확인한다.
 	private static boolean isProcessOfJob(String pidOfJob, String jobId, String myPid) {
 		if (Strings.isNullOrEmpty(pidOfJob) || "0".equals(pidOfJob) || pidOfJob.equals(myPid)) {

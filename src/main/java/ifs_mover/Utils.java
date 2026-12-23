@@ -96,12 +96,12 @@ public class Utils {
 		return moverDB;
 	}
 
-	// ifsmoverRest 는 job 마다 <job-path>/<uuid>/ 를 만들고 그 안의 source-<uuid> 를 -source= 로 넘긴다.
+	// ifsmoverRest 는 job 마다 <job-path>/<uuid>/ 를 만들고 그 안의 source 를 -source= 로 넘긴다.
 	private static final Pattern JOB_DIR_CONF = Pattern.compile(
-			"(?:^|.*[/\\\\])([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})[/\\\\]source-[^/\\\\]+");
+			"(?:^|.*[/\\\\])([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})[/\\\\]source");
 	private static volatile String jobLogDir = null;
 
-	/** source 설정 파일이 job 디렉터리(<uuid>)에 있으면 그 디렉터리 이름, 아니면 null. */
+	/** 설정 파일이 job 디렉터리의 source(<uuid>/source)면 그 디렉터리 이름, 아니면 null. */
 	public static String jobDirName(String sourceConfPath) {
 		if (sourceConfPath == null) {
 			return null;

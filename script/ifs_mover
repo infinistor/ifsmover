@@ -19,7 +19,7 @@ ifs_mover : ifs-mover.jar 실행 스크립트 (python 2·3, Linux·Windows)
 
 로그는 LOG_DIR(/var/log/infinistor/mover)에 남긴다. Windows 이거나 그 디렉터리에 쓸 수 없는 계정이면 설치 디렉터리의 log/ 다.
   ifs_mover.<jobid>.log         CLI 로 돌린 job
-  <uuid>/ifs_mover.<jobid>.log  ifsmoverRest 가 돌린 job (설정 파일 source-<uuid>·target-<uuid> 도 여기에 생긴다)
+  <uuid>/ifs_mover.<jobid>.log  ifsmoverRest 가 돌린 job (설정 파일 source·target 도 여기에 생긴다)
   ifs_mover.log                 job 번호가 정해지기 전, -status·-jobstop·-jobremove 등
   ifs_mover.console.log         뒤에서 도는 job 의 콘솔 출력. 10MB 를 넘으면 .1 로 넘기고 새로 쓴다
 
@@ -61,7 +61,7 @@ def first_existing(*paths):
 
 def absolute_paths(args):
     # 설치 디렉터리에서 실행했으면(ifsmoverRest 가 이렇게 부른다) 그대로 둔다. ifs-mover 는 -source= 의 값이
-    # source-<request_id> 이면 request_id 를 JOB 에 적고, ifsmoverRest 는 그것으로 job 을 찾는다.
+    # source-<request_id>(또는 <request_id>/source)이면 request_id 를 JOB 에 적고, ifsmoverRest 는 그것으로 job 을 찾는다.
     if os.path.realpath(os.getcwd()) == BASE:
         return list(args)
     result = []
@@ -162,6 +162,8 @@ def java_command(args, log_xml, log_dir_property):
 JOB_LOG_KEEP_DAYS = 30
 JOB_LOG_NAME = re.compile(r'^ifs_mover\.(\d+)\.log($|\.)')
 JOB_DIR_NAME = re.compile(r'^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$')
+# job 디렉터리의 설정 파일. ifsmoverRest 가 쓰다 만 임시 파일(source.<uuid>.tmp)도 있을 수 있다.
+JOB_CONF_NAME = re.compile(r'^(source|target)($|\.)')
 
 
 def option_value(args, name):
@@ -219,7 +221,7 @@ def remove_job_logs(log_dir, job_id):
         if not logs:
             continue
         if d != log_dir:
-            logs += [n for n in names if n.startswith("source-") or n.startswith("target-")]
+            logs += [n for n in names if JOB_CONF_NAME.match(n)]
         for name in logs:
             try:
                 os.remove(os.path.join(d, name))
