@@ -600,7 +600,7 @@ public class ObjectMover {
 		public void run() {
 			try {
 				MDC.clear();
-				MDC.put("logFileName", "ifs_mover." + jobId + ".log");
+				MDC.put("logFileName", Utils.jobLogFileName(jobId));
 
 				// DB 를 못 읽으면 예외가 난다. 예전에는 0·빈 목록을 돌려받아 그 구간을 건너뛰고 job 을 COMPLETE 로 끝냈다.
 				long maxSequence = Utils.getDBInstance().getMaxSequence(jobId, isRerun);

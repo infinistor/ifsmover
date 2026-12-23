@@ -16,8 +16,13 @@ ifs_mover : ifs-mover.jar 실행 스크립트 (python 2·3, Linux·Windows)
   lib/ifs-mover.jar      실행 파일
   etc/ifs-mover.conf     DB 설정
   etc/ifs-mover.xml      로그 설정
-  log/                   로그 (ifs_mover.<jobid>.log, 뒤에서 도는 job 의 콘솔 출력은 console.log.
-                         console.log 가 10MB 를 넘으면 console.log.1 로 넘기고 새로 쓴다)
+
+로그는 LOG_DIR(/var/log/infinistor/mover)에 남긴다. Windows 이거나 그 디렉터리에 쓸 수 없는 계정이면 설치 디렉터리의 log/ 다.
+  ifs_mover.<jobid>.log         CLI 로 돌린 job
+  <uuid>/ifs_mover.<jobid>.log  ifsmoverRest 가 돌린 job (설정 파일 source-<uuid>·target-<uuid> 도 여기에 생긴다)
+  ifs_mover.log                 job 번호가 정해지기 전, -status·-jobstop·-jobremove 등
+  ifs_mover.console.log         뒤에서 도는 job 의 콘솔 출력. 10MB 를 넘으면 .1 로 넘기고 새로 쓴다
+
 java 는 설치 디렉터리에서 돈다. .jobId 파일과 sqlite DB(ifs-mover.db)가 여기에 생긴다(ifsmoverRest 의 ifsmover-path).
 
 예전 배치도 그대로 쓸 수 있다.
@@ -29,7 +34,7 @@ java 는 설치 디렉터리에서 돈다. .jobId 파일과 sqlite DB(ifs-mover.
 나머지(-check, -status, -jobstop, -jobremove, --version, 인자 없음)는 앞에서 돌린다.
 job 로그(ifs_mover.<jobid>.log 와 잘라 둔 조각) 정리. 로그 디렉터리는 쓰는 로그 설정 xml 의 LOG_PATH 다.
   job 을 뒤에서 띄울 때 30일 동안 바뀌지 않은 job 로그를 지운다(다시 돌리는 job 의 로그는 남긴다).
-  -jobremove 가 성공하면 그 job 의 로그를 지운다.
+  -jobremove 가 성공하면 그 job 의 로그와 <uuid> 디렉터리를 지운다.
 JVM 옵션은 JAVA_OPTS 로 준다. 예) JAVA_OPTS="-Xmx1g" ./ifs_mover -t=s3 -source=source.conf -target=target.conf
 '''
 import io
@@ -41,6 +46,7 @@ import time
 
 BASE = os.path.dirname(os.path.realpath(os.path.abspath(__file__)))
 OLD_ETC = "/usr/local/pspace/etc/mover"
+LOG_DIR = "/var/log/infinistor/mover"
 
 # 값이 파일 경로인 옵션. 상대 경로는 실행한 디렉터리 기준이므로, java 를 설치 디렉터리에서 돌리기 전에 절대 경로로 바꾼다.
 PATH_OPTIONS = ("-source=", "-target=", "-f=")
@@ -74,11 +80,25 @@ def is_background_job(args):
             and ("-t" in names or "-rerun" in names))
 
 
-def ensure_log_dir():
-    log_dir = os.path.join(BASE, "log")
-    if not os.path.isdir(log_dir):
-        os.makedirs(log_dir)
-    return log_dir
+def make_dir(path):
+    if not os.path.isdir(path):
+        try:
+            os.makedirs(path)
+        except OSError:
+            # 같은 때 뜬 다른 ifs_mover 가 먼저 만들었을 수 있다.
+            if not os.path.isdir(path):
+                raise
+    return path
+
+
+def default_log_dir():
+    if sys.platform != "win32":
+        try:
+            if os.access(make_dir(LOG_DIR), os.W_OK):
+                return LOG_DIR
+        except OSError:
+            pass
+    return make_dir(os.path.join(BASE, "log"))
 
 
 def xml_log_dir(xml, log_dir_property):
@@ -109,7 +129,7 @@ def log_config():
     log_xml = os.path.join(BASE, "etc", "ifs-mover.xml")
     if os.path.isfile(log_xml):
         # ifs-mover.xml 이 로그 디렉터리로 쓴다(xml 에 값을 적었으면 그 값이 우선).
-        log_dir = os.path.join(BASE, "log")
+        log_dir = default_log_dir()
         return log_xml, xml_log_dir(log_xml, log_dir), log_dir
     old_xml = first_existing(os.path.join(OLD_ETC, "ifs-mover.xml"))
     if old_xml is not None:
@@ -132,7 +152,6 @@ def java_command(args, log_xml, log_dir_property):
     if log_xml is not None:
         cmd.append("-Dlogback.configurationFile=" + log_xml)
     if log_dir_property is not None:
-        ensure_log_dir()
         cmd.append("-Difsmover.log.dir=" + log_dir_property)
 
     return cmd + ["-jar", jar] + args
@@ -142,6 +161,7 @@ def java_command(args, log_xml, log_dir_property):
 # job 을 뒤에서 띄울 때마다 이 날수 동안 바뀌지 않은 job 로그를 지운다.
 JOB_LOG_KEEP_DAYS = 30
 JOB_LOG_NAME = re.compile(r'^ifs_mover\.(\d+)\.log($|\.)')
+JOB_DIR_NAME = re.compile(r'^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$')
 
 
 def option_value(args, name):
@@ -151,54 +171,86 @@ def option_value(args, name):
     return None
 
 
+def job_log_dirs(log_dir):
+    # 로그 디렉터리와 그 아래의 job 디렉터리(<uuid>)들.
+    dirs = [log_dir]
+    for name in os.listdir(log_dir):
+        path = os.path.join(log_dir, name)
+        if JOB_DIR_NAME.match(name) and os.path.isdir(path) and not os.path.islink(path):
+            dirs.append(path)
+    return dirs
+
+
 def remove_old_job_logs(log_dir, keep_job_id):
     if log_dir is None or not os.path.isdir(log_dir):
         return
-    limit = time.time() - JOB_LOG_KEEP_DAYS * 24 * 60 * 60
-    for name in os.listdir(log_dir):
-        m = JOB_LOG_NAME.match(name)
-        if m is None or m.group(1) == keep_job_id:
-            continue
-        path = os.path.join(log_dir, name)
+    now = time.time()
+    limit = now - JOB_LOG_KEEP_DAYS * 24 * 60 * 60
+    for d in job_log_dirs(log_dir):
         try:
-            if os.path.isfile(path) and os.path.getmtime(path) < limit:
-                os.remove(path)
+            names = os.listdir(d)
+            # 빈 job 디렉터리. ifsmoverRest 가 막 만들고 아직 설정 파일을 쓰지 않은 것일 수 있어 하루 지난 것만 지운다.
+            if d != log_dir and not names and os.path.getmtime(d) < now - 24 * 60 * 60:
+                os.rmdir(d)
         except OSError:
-            pass
-
-
-def remove_job_logs(log_dir, job_id):
-    # -jobremove 로 지운 job 의 로그를 지운다.
-    if log_dir is None or not os.path.isdir(log_dir) or not job_id.isdigit():
-        return
-    for name in os.listdir(log_dir):
-        m = JOB_LOG_NAME.match(name)
-        if m is not None and m.group(1) == job_id:
+            continue
+        for name in names:
+            m = JOB_LOG_NAME.match(name)
+            if m is None or m.group(1) == keep_job_id:
+                continue
+            path = os.path.join(d, name)
             try:
-                os.remove(os.path.join(log_dir, name))
+                if os.path.isfile(path) and os.path.getmtime(path) < limit:
+                    os.remove(path)
             except OSError:
                 pass
 
 
-# console.log 가 이 크기를 넘으면 job 을 띄우기 전에 console.log.1 로 넘긴다(앞의 console.log.1 은 지워진다).
+def remove_job_logs(log_dir, job_id):
+    # -jobremove 로 지운 job 의 로그를 지운다. job 디렉터리(<uuid>)면 남은 설정 파일(S3 키가 있다)과 디렉터리도 지운다.
+    if log_dir is None or not os.path.isdir(log_dir) or not job_id.isdigit():
+        return
+    for d in job_log_dirs(log_dir):
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        logs = [n for n in names if JOB_LOG_NAME.match(n) and JOB_LOG_NAME.match(n).group(1) == job_id]
+        if not logs:
+            continue
+        if d != log_dir:
+            logs += [n for n in names if n.startswith("source-") or n.startswith("target-")]
+        for name in logs:
+            try:
+                os.remove(os.path.join(d, name))
+            except OSError:
+                pass
+        if d != log_dir:
+            try:
+                os.rmdir(d)
+            except OSError:
+                pass
+
+
+# ifs_mover.console.log 가 이 크기를 넘으면 job 을 띄우기 전에 .1 로 넘긴다(앞의 .1 은 지워진다).
 # 그래서 두 파일을 합쳐도 이 크기의 두 배 남짓을 넘지 않는다.
 CONSOLE_LOG_MAX = 10 * 1024 * 1024
 
 
-def open_console_log():
-    path = os.path.join(ensure_log_dir(), "console.log")
+def open_console_log(log_dir):
+    path = os.path.join(make_dir(log_dir or default_log_dir()), "ifs_mover.console.log")
     try:
         if os.path.getsize(path) > CONSOLE_LOG_MAX:
-            # 아직 도는 job 은 열어 둔 파일(이제 console.log.1)에 계속 쓴다.
+            # 아직 도는 job 은 열어 둔 파일(이제 .1)에 계속 쓴다.
             os.rename(path, path + ".1")
     except OSError:
         pass
     return open(path, "ab")
 
 
-def run_background(cmd):
+def run_background(cmd, log_dir):
     devnull = open(os.devnull, "rb")
-    out = open_console_log()
+    out = open_console_log(log_dir)
     # nohup 처럼: 새 세션으로 떼어 내서 터미널·ifsmoverRest 가 끝나도 job 은 계속 돈다.
     subprocess.Popen(cmd, stdin=devnull, stdout=out, stderr=subprocess.STDOUT, preexec_fn=os.setsid)
 
@@ -221,7 +273,7 @@ def main():
 
     if is_background_job(args):
         remove_old_job_logs(log_dir, option_value(args, "-rerun"))
-        run_background(cmd)
+        run_background(cmd, log_dir)
         sys.exit(0)
 
     sys.stdout.flush()

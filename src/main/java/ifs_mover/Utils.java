@@ -10,6 +10,8 @@
 */
 package ifs_mover;
 
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import com.google.common.base.CharMatcher;
 
 import ifs_mover.db.Dialect;
@@ -92,5 +94,33 @@ public class Utils {
 			moverDB = RetryingMoverDB.wrap(new JdbcMoverDB(Dialect.of(MoverConfig.getInstance().getDBRepository())));
 		}
 		return moverDB;
+	}
+
+	// ifsmoverRest 는 job 마다 <job-path>/<uuid>/ 를 만들고 그 안의 source-<uuid> 를 -source= 로 넘긴다.
+	private static final Pattern JOB_DIR_CONF = Pattern.compile(
+			"(?:^|.*[/\\\\])([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})[/\\\\]source-[^/\\\\]+");
+	private static volatile String jobLogDir = null;
+
+	/** source 설정 파일이 job 디렉터리(<uuid>)에 있으면 그 디렉터리 이름, 아니면 null. */
+	public static String jobDirName(String sourceConfPath) {
+		if (sourceConfPath == null) {
+			return null;
+		}
+		Matcher m = JOB_DIR_CONF.matcher(sourceConfPath);
+		return m.matches() ? m.group(1) : null;
+	}
+
+	public static void setJobLogDir(String sourceConfPath) {
+		jobLogDir = jobDirName(sourceConfPath);
+	}
+
+	public static String getJobLogDir() {
+		return jobLogDir;
+	}
+
+	/** 로그 디렉터리(ifs-mover.xml 의 LOG_PATH) 기준의 job 로그 이름. job 디렉터리가 있으면 그 안에 남긴다. */
+	public static String jobLogFileName(String jobId) {
+		String name = "ifs_mover." + jobId + ".log";
+		return jobLogDir == null ? name : jobLogDir + "/" + name;
 	}
 }

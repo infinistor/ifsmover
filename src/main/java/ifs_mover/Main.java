@@ -38,6 +38,7 @@ public class Main {
 	private static final Logger logger = LoggerFactory.getLogger(Main.class);
 	private static final String JOBID_PATH = "./.jobId";
 	private static final String REST_SOURCE_CONF_PREFIX = "source-";
+	private static final String SOURCE_OPTION = "-source=";
 	private static final int REQUEST_ID_MAX_LENGTH = 64;
 	private static final String IFS_MOVER_JAR = "ifs-mover.jar";
 	private static final int THREAD_COUNT = 5;
@@ -138,8 +139,11 @@ public class Main {
 			}
 			logger.info("jobId = {}, requestId = {}", jobId, requestId);
 
-			writeJobID(jobId, requestId);
-			MDC.put("logFileName", "ifs_mover." + jobId + ".log");
+			Utils.setJobLogDir(options.getSourceConfPath());
+			if (Utils.getJobLogDir() == null) {
+				writeJobID(jobId, requestId);
+			}
+			MDC.put("logFileName", Utils.jobLogFileName(jobId));
 			logger.info("IFS_MOVER({}) MOVE START", pid);
 			try {
 				logger.info("create jobid table ...");
@@ -206,7 +210,8 @@ public class Main {
 		case RERUN:
 			jobId = options.getRerunId();
 
-			MDC.put("logFileName", "ifs_mover." + jobId + ".log");
+			Utils.setJobLogDir(options.getSourceConfPath());
+			MDC.put("logFileName", Utils.jobLogFileName(jobId));
 			logger.info("IFS_MOVER({}) RERUN START", pid);
 			String job_type = Utils.getDBInstance().getJobType(jobId);
 			if (job_type == null) {
@@ -612,10 +617,18 @@ public class Main {
 		}
 	}
 
-	// ifsmoverRest 는 source 설정 파일을 "source-<uuid>" 이름으로 만들어 넘긴다. 그 uuid 를 요청 키(JOB.request_id)로 쓴다.
-	// CLI 로 직접 돌려서 이 모양이 아니면 null 이다.
+	// ifsmoverRest 가 넘긴 source 설정 파일이면 그 이름의 uuid 를 요청 키(JOB.request_id)로 쓴다.
+	// - <job-path>/<uuid>/source-<uuid> : 디렉터리 이름도 uuid 여야 한다. CLI 로 준 source-xxx 파일과 헷갈리지 않기 위해서다.
+	// - source-<uuid>                   : 설치 디렉터리에 만드는 ifsmoverRest. 경로 없이 이름만 온다.
+	// 둘 다 아니면 null 이다.
 	private static String requestIdFromSourceConf(String path) {
-		if (path == null || !path.startsWith(REST_SOURCE_CONF_PREFIX)) {
+		if (path == null) {
+			return null;
+		}
+		if (Utils.jobDirName(path) != null) {
+			path = Paths.get(path).getFileName().toString();
+		}
+		if (!path.startsWith(REST_SOURCE_CONF_PREFIX)) {
 			return null;
 		}
 
@@ -626,7 +639,7 @@ public class Main {
 		return requestId;
 	}
 
-	// .jobId<uuid> 파일은 옛 ifsmoverRest 호환용이다. 새 ifsmoverRest 는 JOB.request_id 로 찾는다.
+	// .jobId<uuid> 파일은 옛 ifsmoverRest 호환용이다. job 디렉터리를 쓰는 ifsmoverRest 는 JOB.request_id 로 찾는다.
 	// 임시 파일에 다 쓴 뒤 rename 해서, 읽는 쪽이 빈 파일을 보지 않게 한다.
 	private static void writeJobID(String jobID, String requestId) {
 		if (requestId == null) {
@@ -650,7 +663,7 @@ public class Main {
 	// DB 에 남은 pid 를 죽이기 전에 그 프로세스가 정말 이 job 을 돌리는 ifs_mover 인지 /proc 에서 확인한다.
 	// pid 는 OS 가 다시 쓰므로, 끝났거나 죽은 job 의 pid 가 지금은 상관없는 프로세스일 수 있다.
 	// - ifs-mover.jar 로 돈 java 가 아니면 죽이지 않는다.
-	// - rerun 이면 "-rerun=<jobId>", ifsmoverRest 가 띄운 move 면 "-source=source-<request_id>" 인자가 있어야 한다.
+	// - rerun 이면 "-rerun=<jobId>", ifsmoverRest 가 띄운 move 면 source-<request_id> 설정 파일을 준 -source= 인자가 있어야 한다.
 	// - CLI 로 띄운 move 는 request_id 가 없어 ifs-mover.jar 인지까지만 확인한다.
 	private static boolean isProcessOfJob(String pidOfJob, String jobId, String myPid) {
 		if (Strings.isNullOrEmpty(pidOfJob) || "0".equals(pidOfJob) || pidOfJob.equals(myPid)) {
@@ -672,7 +685,7 @@ public class Main {
 				isMover = true;
 			} else if (arg.equals("-rerun=" + jobId)) {
 				isThisJob = true;
-			} else if (requestId != null && arg.equals("-source=" + REST_SOURCE_CONF_PREFIX + requestId)) {
+			} else if (requestId != null && arg.startsWith(SOURCE_OPTION) && requestId.equals(requestIdFromSourceConf(arg.substring(SOURCE_OPTION.length())))) {
 				isThisJob = true;
 			}
 		}
