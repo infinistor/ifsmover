@@ -37,6 +37,7 @@ import com.amazonaws.auth.BasicAWSCredentials;
 import com.amazonaws.client.builder.AwsClientBuilder;
 import com.amazonaws.services.s3.AmazonS3;
 import com.amazonaws.services.s3.AmazonS3ClientBuilder;
+import com.amazonaws.services.s3.Headers;
 import com.amazonaws.services.s3.model.AccessControlList;
 import com.amazonaws.services.s3.model.BucketPolicy;
 import com.amazonaws.services.s3.model.BucketVersioningConfiguration;
@@ -791,13 +792,55 @@ public class IfsS3 implements Repository, S3 {
 		return data;
 	}
 
+	// 원본 응답에서 대상 객체로 옮길 헤더. ETag·Last-Modified 처럼 응답에만 쓰는 것은 옮기지 않는다.
+	private static final String[] TARGET_HEADERS = {
+		Headers.CONTENT_LENGTH,
+		Headers.CONTENT_TYPE,
+		Headers.CONTENT_ENCODING,
+		Headers.CONTENT_LANGUAGE,
+		Headers.CONTENT_DISPOSITION,
+		Headers.CACHE_CONTROL,
+		Headers.STORAGE_CLASS,
+		Headers.REDIRECT_LOCATION,
+		Headers.SERVER_SIDE_ENCRYPTION,
+		Headers.SERVER_SIDE_ENCRYPTION_AWS_KMS_KEYID,
+		Headers.SERVER_SIDE_ENCRYPTION_BUCKET_KEY_ENABLED,
+		Headers.OBJECT_LOCK_MODE,
+		Headers.OBJECT_LOCK_RETAIN_UNTIL_DATE,
+		Headers.OBJECT_LOCK_LEGAL_HOLD_STATUS
+	};
+
+	/**
+	 * 원본에서 읽은 메타데이터를 대상에 보낼 메타데이터로 새로 만든다.
+	 * 원본이 헤더 이름을 소문자로 보내면 SDK 는 그 이름을 그대로 들고 있다가 content-length 를 걸러내지 못하고,
+	 * PUT 이 "Content-Length header already present" 로 실패한다. 그래서 표준 이름으로 옮겨 담는다.
+	 */
+	static ObjectMetadata toTargetMetadata(ObjectMetadata source) {
+		if (source == null) {
+			return null;
+		}
+		ObjectMetadata target = new ObjectMetadata();
+		for (String header : TARGET_HEADERS) {
+			// 이름의 대소문자를 구분하지 않고 찾는다
+			Object value = source.getRawMetadataValue(header);
+			if (value != null) {
+				target.setHeader(header, value);
+			}
+		}
+		if (source.getHttpExpiresDate() != null) {
+			target.setHttpExpiresDate(source.getHttpExpiresDate());
+		}
+		target.setUserMetadata(source.getUserMetadata());
+		return target;
+	}
+
 	@Override
 	public String startMultipart(AmazonS3 client, String bucket, String key, ObjectMetadata objectMetadata) {
 		if (!isMetadata) {
 			InitiateMultipartUploadResult initMultipart = client.initiateMultipartUpload(new InitiateMultipartUploadRequest(bucket, key, new ObjectMetadata()));
 			return initMultipart.getUploadId();
 		} else {
-			InitiateMultipartUploadResult initMultipart = client.initiateMultipartUpload(new InitiateMultipartUploadRequest(bucket, key, objectMetadata));
+			InitiateMultipartUploadResult initMultipart = client.initiateMultipartUpload(new InitiateMultipartUploadRequest(bucket, key, toTargetMetadata(objectMetadata)));
 			return initMultipart.getUploadId();
 		}
 	}
@@ -838,7 +881,7 @@ public class IfsS3 implements Repository, S3 {
 				meta.setContentLength(data.getSize());
 				data.setMetadata(meta);
 			}
-			putObjectRequest = new PutObjectRequest(bucket, key, data.getInputStream(), data.getMetadata());
+			putObjectRequest = new PutObjectRequest(bucket, key, data.getInputStream(), toTargetMetadata(data.getMetadata()));
 		}
 
 		return client.putObject(putObjectRequest);
@@ -983,7 +1026,7 @@ public class IfsS3 implements Repository, S3 {
 
 	@Override
 	public PutObjectResult putObject(AmazonS3 client, String bucketName, String key, InputStream input, ObjectMetadata metadata) {
-		PutObjectRequest putObjectRequest = new PutObjectRequest(bucketName, key, input, metadata);
+		PutObjectRequest putObjectRequest = new PutObjectRequest(bucketName, key, input, toTargetMetadata(metadata));
 		putObjectRequest.getRequestClientOptions().setReadLimit(0);
 		return client.putObject(putObjectRequest);
 	}
